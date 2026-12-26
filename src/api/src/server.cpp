@@ -6478,7 +6478,11 @@ unsigned status_for(const Error& e) {
         e.code == "memory.share_immutable" ||
         e.code == "memory.retention_policy_immutable") return 409;
     if (e.code == "memory.unavailable" || e.code == "memory.schema_upgrade_required" ||
-        e.code == "memory.index_stale" || e.code == "memory.pool_exhausted" ||
+        e.code == "memory.index_stale" || e.code == "memory.vector_index_stale" ||
+        e.code == "memory.embedding_unavailable" ||
+        e.code == "memory.embedding_provider_rejected" ||
+        e.code == "memory.embedding_invalid_response" ||
+        e.code == "memory.pool_exhausted" ||
         e.code == "memory.storage_unavailable" || e.code == "memory.commit_unknown" ||
         e.code == "memory.timeout" || e.code == "memory.serialization_failure" ||
         e.code == "memory.storage_error" || e.code == "memory.constraint_violation") {
@@ -6991,6 +6995,11 @@ bj::object memory_score_json(const memory::MemoryScoreBreakdown& score) {
         matched.push_back(bj::value{term});
     }
     out["matched_terms"] = std::move(matched);
+    out["base_total_q16"] = score.base_total_q16;
+    out["vector_q16"] = score.vector_q16;
+    out["lexical_rank"] = score.lexical_rank;
+    out["vector_rank"] = score.vector_rank;
+    out["rrf_q16"] = score.rrf_q16;
     return out;
 }
 
@@ -7026,6 +7035,8 @@ bj::object memory_stats_json(const memory::MemoryQueryStats& stats) {
     out["rejected_retention"] = stats.rejected_retention;
     out["truncated"] = stats.truncated;
     out["rejected_kind"] = stats.rejected_kind;
+    out["vector_coverage_q16"] = stats.vector_coverage_q16;
+    out["vector_uncovered_docs"] = stats.vector_uncovered_docs;
     return out;
 }
 
@@ -11338,6 +11349,42 @@ awaitable<http::response<http::string_body>> handle_cell(
             }
             request.object = object.value;
         }
+        if (const auto mode_q = raw_query_param(query, "mode", 16); mode_q.present) {
+            const auto m = mode_q.valid ? memory::memory_recall_mode_from_name(mode_q.value)
+                                        : std::nullopt;
+            if (!m)
+                co_return err_res(400, "validation_failed",
+                                  "mode must be lexical, hybrid or vector");
+            request.mode = *m;
+        }
+        if (const auto vc_q = raw_query_param(query, "vector_consistency", 16); vc_q.present) {
+            const auto vc = vc_q.valid
+                                ? memory::memory_vector_consistency_from_name(vc_q.value)
+                                : std::nullopt;
+            if (!vc)
+                co_return err_res(400, "validation_failed",
+                                  "vector_consistency must be best_effort or strict");
+            request.vector_consistency = *vc;
+        }
+        const auto rrf_q = cell_http::query_u64_checked(query, "rrf_k");
+        if (rrf_q.present && (!rrf_q.valid || rrf_q.value == 0 || rrf_q.value > 10000))
+            co_return err_res(400, "validation_failed", "rrf_k must be 1..10000");
+        if (rrf_q.present) request.rrf_k = static_cast<std::uint32_t>(rrf_q.value);
+        const auto vcl_q = cell_http::query_u64_checked(query, "vector_candidate_limit");
+        if (vcl_q.present &&
+            (!vcl_q.valid || vcl_q.value == 0 ||
+             vcl_q.value > memory::max_scoped_memory_candidate_limit)) {
+            co_return err_res(400, "validation_failed", "vector_candidate_limit must be 1..1024");
+        }
+        if (vcl_q.present) {
+            request.vector_candidate_limit = static_cast<std::uint32_t>(vcl_q.value);
+        }
+        const auto lw_q = cell_http::query_u64_checked(query, "lexical_weight_q16");
+        if (lw_q.present && (!lw_q.valid || lw_q.value > 65536))
+            co_return err_res(400, "validation_failed", "lexical_weight_q16 must be 0..65536");
+        if (lw_q.present) {
+            request.lexical_weight_q16 = static_cast<std::uint32_t>(lw_q.value);
+        }
         if (const auto kind = raw_query_param(query, "kind", 16); kind.present) {
             if (!kind.valid) {
                 co_return err_res(400, "validation_failed", "kind must be fact, summary or episode");
@@ -11447,6 +11494,7 @@ awaitable<http::response<http::string_body>> handle_cell(
             if (request.kind) response["kind"] = memory::memory_kind_name(*request.kind);
             else response["kind"] = nullptr;
             response["session_scope"] = session_scope_name;
+            response["mode"] = memory::memory_recall_mode_name(request.mode);
             co_return json_res(200, std::move(response));
         }
         auto explained = co_await impl.cell_offload<Result<memory::MemoryExplainResult>>(
@@ -11461,6 +11509,7 @@ awaitable<http::response<http::string_body>> handle_cell(
         if (request.kind) response["kind"] = memory::memory_kind_name(*request.kind);
         else response["kind"] = nullptr;
         response["session_scope"] = session_scope_name;
+        response["mode"] = memory::memory_recall_mode_name(request.mode);
         bj::array terms;
         for (const auto& term : (**explained).query_terms) {
             terms.push_back(bj::value{term});

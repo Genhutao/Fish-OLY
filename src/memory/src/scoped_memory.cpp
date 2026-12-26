@@ -806,6 +806,49 @@ Result<void> validate_memory_recall_request(const MemoryRecallRequest& request) 
     auto requester_ok = resolve_memory_requester(request.scope, request.requester,
                                                  request.share_grant);
     if (!requester_ok) return unexpected(requester_ok.error());
+    switch (request.mode) {
+    case MemoryRecallMode::lexical:
+    case MemoryRecallMode::hybrid:
+    case MemoryRecallMode::vector: break;
+    default:
+        return unexpected(err("memory.invalid_query", "unsupported recall mode"));
+    }
+    switch (request.vector_consistency) {
+    case MemoryVectorConsistency::best_effort:
+    case MemoryVectorConsistency::strict: break;
+    default:
+        return unexpected(err("memory.invalid_query", "unsupported vector consistency"));
+    }
+    if (request.rrf_k == 0 || request.rrf_k > 10000) {
+        return unexpected(err("memory.invalid_query", "rrf_k must be 1..10000"));
+    }
+    if (request.vector_candidate_limit == 0 ||
+        request.vector_candidate_limit > max_scoped_memory_candidate_limit) {
+        return unexpected(err("memory.invalid_candidate_limit",
+                              "vector_candidate_limit must be 1..1024"));
+    }
+    if (request.lexical_weight_q16 > 65536) {
+        return unexpected(err("memory.invalid_query", "lexical_weight_q16 must be 0..65536"));
+    }
+    if (request.embedding_profile) {
+        auto prof = validate_memory_embedding_profile(*request.embedding_profile);
+        if (!prof) return unexpected(prof.error());
+    }
+    if (request.mode != MemoryRecallMode::lexical) {
+        if (request.query.empty() && !request.query_embedding) {
+            return unexpected(err("memory.invalid_query",
+                                  "vector or hybrid recall requires non-empty query or query_embedding"));
+        }
+        if (request.query_embedding) {
+            if (!request.embedding_profile) {
+                return unexpected(err("memory.invalid_query",
+                                      "query_embedding requires embedding_profile"));
+            }
+            auto vals = validate_embedding_values(*request.query_embedding,
+                                                  request.embedding_profile->dimensions);
+            if (!vals) return unexpected(vals.error());
+        }
+    }
     auto terms = memory_query_terms(request.query);
     if (!terms) return unexpected(terms.error());
     auto segments = memory_visibility_segments(request);
@@ -1220,6 +1263,117 @@ Result<std::vector<lineage::Segment>> memory_visibility_segments(
     return request.lineage->replay_chain(request.scope.session);
 }
 
+Result<std::vector<MemoryHit>> fuse_memory_vector_lanes(
+    const std::vector<MemoryRecordView>& lexical_cands,
+    const std::vector<std::pair<MemoryRecordView, std::vector<double>>>& vector_cands,
+    const std::vector<double>& query_vec, const MemoryRecallRequest& request) {
+    auto terms = memory_query_terms(request.query);
+    if (!terms) return unexpected(terms.error());
+    struct Entry {
+        MemoryRecordView view;
+        bool in_lex{false};
+        MemoryScoreBreakdown base_score{};
+        bool base_scored{false};
+        bool has_vec{false};
+        std::uint32_t vec_unit_q16{};
+        std::int32_t lex_rank{0};
+        std::int32_t vec_rank{0};
+    };
+    std::map<std::pair<SessionId, MemoryId>, Entry> entries;
+    for (const auto& view : lexical_cands) {
+        const auto key = std::make_pair(view.scope.session, view.memory);
+        auto [it, inserted] = entries.emplace(key, Entry{});
+        if (inserted) it->second.view = view;
+        it->second.in_lex = true;
+        if (!it->second.base_scored) {
+            auto sc = score_memory_record(it->second.view, request, *terms);
+            if (!sc) return unexpected(sc.error());
+            it->second.base_score = *sc;
+            it->second.base_scored = true;
+        }
+    }
+    std::vector<std::pair<SessionId, MemoryId>> lex_keys;
+    for (const auto& [k, e] : entries) {
+        if (e.in_lex) lex_keys.push_back(k);
+    }
+    std::sort(lex_keys.begin(), lex_keys.end(), [&](const auto& a, const auto& b) {
+        const auto& ea = entries[a];
+        const auto& eb = entries[b];
+        if (ea.base_score.base_total_q16 != eb.base_score.base_total_q16) {
+            return ea.base_score.base_total_q16 > eb.base_score.base_total_q16;
+        }
+        if (a.second != b.second) return a.second < b.second;
+        return a.first < b.first;
+    });
+    for (std::size_t i = 0; i < lex_keys.size(); ++i) {
+        entries[lex_keys[i]].lex_rank = static_cast<std::int32_t>(i + 1);
+    }
+
+    for (const auto& item : vector_cands) {
+        const auto& view = item.first;
+        auto cos_q16 = memory_cosine_unit_q16(query_vec, item.second);
+        if (!cos_q16) return unexpected(cos_q16.error());
+        const auto key = std::make_pair(view.scope.session, view.memory);
+        auto [it, inserted] = entries.emplace(key, Entry{});
+        if (inserted) it->second.view = view;
+        it->second.has_vec = true;
+        it->second.vec_unit_q16 = *cos_q16;
+    }
+    std::vector<std::pair<SessionId, MemoryId>> vec_keys;
+    for (const auto& [k, e] : entries) {
+        if (e.has_vec) vec_keys.push_back(k);
+    }
+    std::sort(vec_keys.begin(), vec_keys.end(), [&](const auto& a, const auto& b) {
+        const auto& ea = entries[a];
+        const auto& eb = entries[b];
+        if (ea.vec_unit_q16 != eb.vec_unit_q16) return ea.vec_unit_q16 > eb.vec_unit_q16;
+        if (a.second != b.second) return a.second < b.second;
+        return a.first < b.first;
+    });
+    for (std::size_t i = 0; i < vec_keys.size(); ++i) {
+        entries[vec_keys[i]].vec_rank = static_cast<std::int32_t>(i + 1);
+    }
+
+    const std::uint32_t lex_w = request.mode == MemoryRecallMode::vector
+                                    ? 0u : request.lexical_weight_q16;
+    const std::uint32_t vec_w = request.mode == MemoryRecallMode::vector
+                                    ? 65536u : (65536u - request.lexical_weight_q16);
+    std::vector<MemoryHit> hits;
+    hits.reserve(entries.size());
+    for (auto& [key, e] : entries) {
+        if (!e.base_scored) {
+            auto sc = score_memory_record(e.view, request, *terms);
+            if (!sc) return unexpected(sc.error());
+            e.base_score = *sc;
+            e.base_scored = true;
+        }
+        MemoryScoreBreakdown score = e.base_score;
+        score.lexical_rank = e.lex_rank;
+        score.vector_rank = e.vec_rank;
+        score.vector_q16 = e.has_vec ? e.vec_unit_q16 : 0u;
+        score.rrf_q16 = memory_rrf_score_q16(e.lex_rank, e.vec_rank, lex_w, vec_w,
+                                             request.rrf_k);
+        score.total_q16 = memory_rerank_total_q16(request.mode, score.rrf_q16,
+                                                  score.vector_q16,
+                                                  score.base_total_q16);
+        MemoryHit hit;
+        hit.scope = e.view.scope;
+        hit.memory = e.view.memory;
+        hit.candidate_revision = e.view.candidate_revision;
+        hit.overlay_revision = e.view.overlay.revision;
+        hit.overlay_base_revision = e.view.overlay.base_candidate_revision;
+        hit.content = e.view.effective_content;
+        hit.effective_importance = e.view.effective_importance;
+        hit.state = e.view.effective_state;
+        hit.reviewed = e.view.reviewed;
+        hit.kind = e.view.revision.kind;
+        hit.score = std::move(score);
+        hits.push_back(std::move(hit));
+    }
+    std::sort(hits.begin(), hits.end(), memory_hit_rank_before);
+    return hits;
+}
+
 Result<MemoryScoreBreakdown> score_memory_record(const MemoryRecordView& record,
                                                   const MemoryRecallRequest& request,
                                                   const std::vector<std::string>& query_terms) {
@@ -1292,8 +1446,154 @@ Result<MemoryScoreBreakdown> score_memory_record(const MemoryRecordView& record,
     score.confidence_q16 = confidence;
     score.structure_q16 = structure;
     score.total_q16 = static_cast<std::uint32_t>(total);
+    score.base_total_q16 = score.total_q16;
     score.matched_terms = std::move(matched);
     return score;
+}
+
+const char* memory_recall_mode_name(MemoryRecallMode mode) noexcept {
+    switch (mode) {
+    case MemoryRecallMode::lexical: return "lexical";
+    case MemoryRecallMode::hybrid: return "hybrid";
+    case MemoryRecallMode::vector: return "vector";
+    }
+    return "lexical";
+}
+
+std::optional<MemoryRecallMode> memory_recall_mode_from_name(std::string_view name) noexcept {
+    if (name == "lexical") return MemoryRecallMode::lexical;
+    if (name == "hybrid") return MemoryRecallMode::hybrid;
+    if (name == "vector") return MemoryRecallMode::vector;
+    return std::nullopt;
+}
+
+const char* memory_vector_consistency_name(MemoryVectorConsistency value) noexcept {
+    return value == MemoryVectorConsistency::strict ? "strict" : "best_effort";
+}
+
+std::optional<MemoryVectorConsistency> memory_vector_consistency_from_name(
+    std::string_view name) noexcept {
+    if (name == "best_effort") return MemoryVectorConsistency::best_effort;
+    if (name == "strict") return MemoryVectorConsistency::strict;
+    return std::nullopt;
+}
+
+Result<void> validate_memory_embedding_profile(const MemoryEmbeddingProfile& profile) {
+    if (profile.model_id.empty() || profile.model_id.size() > 128 ||
+        profile.model_version.empty() || profile.model_version.size() > 64) {
+        return unexpected(err("memory.invalid_query", "invalid embedding profile model identity"));
+    }
+    for (const char raw : profile.model_id) {
+        const auto c = static_cast<unsigned char>(raw);
+        if (c < 0x21u || c > 0x7eu) {
+            return unexpected(err("memory.invalid_query", "model_id must be visible ASCII"));
+        }
+    }
+    for (const char raw : profile.model_version) {
+        const auto c = static_cast<unsigned char>(raw);
+        if (c < 0x21u || c > 0x7eu) {
+            return unexpected(err("memory.invalid_query",
+                                  "model_version must be visible ASCII"));
+        }
+    }
+    if (profile.dimensions < min_memory_embedding_dimensions ||
+        profile.dimensions > max_memory_embedding_dimensions) {
+        return unexpected(err("memory.invalid_query", "embedding dimensions must be 8..4096"));
+    }
+    return {};
+}
+
+Result<void> validate_embedding_values(const std::vector<double>& values,
+                                       std::uint32_t dimensions) {
+    if (dimensions < min_memory_embedding_dimensions ||
+        dimensions > max_memory_embedding_dimensions || values.size() != dimensions) {
+        return unexpected(err("memory.embedding_invalid_response",
+                              "embedding vector dimension mismatch"));
+    }
+    double norm_sq = 0.0;
+    for (const double v : values) {
+        if (!std::isfinite(v) || std::abs(v) > 1.0e6) {
+            return unexpected(err("memory.embedding_invalid_response",
+                                  "embedding vector contains non-finite or huge component"));
+        }
+        norm_sq += v * v;
+    }
+    if (!(norm_sq > 1.0e-20)) {
+        return unexpected(err("memory.embedding_invalid_response",
+                              "embedding vector must be non-zero"));
+    }
+    return {};
+}
+
+Result<std::uint32_t> memory_cosine_unit_q16(const std::vector<double>& a,
+                                             const std::vector<double>& b) {
+    if (a.size() != b.size() || a.empty()) {
+        return unexpected(err("memory.invalid_query", "cosine vector length mismatch"));
+    }
+    double dot = 0.0;
+    double na = 0.0;
+    double nb = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+            return unexpected(err("memory.invalid_query", "cosine input must be finite"));
+        }
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    if (!(na > 0.0) || !(nb > 0.0)) {
+        return unexpected(err("memory.invalid_query", "cosine input must be non-zero"));
+    }
+    double cos = dot / std::sqrt(na * nb);
+    if (cos > 1.0) cos = 1.0;
+    if (cos < -1.0) cos = -1.0;
+    const auto scaled = static_cast<std::int64_t>(std::llround((cos + 1.0) * 32768.0));
+    const std::int64_t clamped = std::max<std::int64_t>(0, std::min<std::int64_t>(65536, scaled));
+    return static_cast<std::uint32_t>(clamped);
+}
+
+std::uint32_t memory_rrf_score_q16(std::int32_t lexical_rank, std::int32_t vector_rank,
+                                   std::uint32_t lexical_weight_q16,
+                                   std::uint32_t vector_weight_q16, std::uint32_t rrf_k) {
+    if (rrf_k == 0 || lexical_weight_q16 + vector_weight_q16 == 0) return 0;
+    // unit(rank) = 2^32 / (k + rank) — integer lane score with abundant precision.
+    const std::uint64_t unit_one = (1ull << 32) / (static_cast<std::uint64_t>(rrf_k) + 1);
+    const std::uint64_t unit_lex =
+        lexical_rank > 0 ? (1ull << 32) / (static_cast<std::uint64_t>(rrf_k) +
+                                           static_cast<std::uint64_t>(lexical_rank))
+                         : 0ull;
+    const std::uint64_t unit_vec =
+        vector_rank > 0 ? (1ull << 32) / (static_cast<std::uint64_t>(rrf_k) +
+                                          static_cast<std::uint64_t>(vector_rank))
+                        : 0ull;
+    // Normalize against a full-weight rank-1 item so two present lanes at rank 1 -> 65536.
+    const std::uint64_t num = static_cast<std::uint64_t>(lexical_weight_q16) * unit_lex +
+                              static_cast<std::uint64_t>(vector_weight_q16) * unit_vec;
+    const std::uint64_t denom = static_cast<std::uint64_t>(lexical_weight_q16 + vector_weight_q16) *
+                                unit_one;
+    if (denom == 0) return 0;
+    return static_cast<std::uint32_t>((num * 65536ull + denom / 2) / denom);
+}
+
+std::uint32_t memory_rerank_total_q16(MemoryRecallMode mode, std::uint32_t rrf_q16,
+                                      std::uint32_t vector_q16, std::uint32_t base_total_q16) {
+    if (mode == MemoryRecallMode::vector) return vector_q16;
+    if (mode == MemoryRecallMode::lexical) return base_total_q16;
+    const std::uint64_t weighted =
+        static_cast<std::uint64_t>(rrf_q16) * memory_rerank_w_rrf_q16 +
+        static_cast<std::uint64_t>(vector_q16) * memory_rerank_w_vector_q16 +
+        static_cast<std::uint64_t>(base_total_q16) * memory_rerank_w_base_q16;
+    return static_cast<std::uint32_t>((weighted + 32768ull) / 65536ull);
+}
+
+bool memory_hit_rank_before(const MemoryHit& a, const MemoryHit& b) noexcept {
+    if (a.score.total_q16 != b.score.total_q16) return a.score.total_q16 > b.score.total_q16;
+    if (a.score.base_total_q16 != b.score.base_total_q16) {
+        return a.score.base_total_q16 > b.score.base_total_q16;
+    }
+    if (a.memory != b.memory) return a.memory < b.memory;
+    if (a.scope.session != b.scope.session) return a.scope.session < b.scope.session;
+    return a.candidate_revision < b.candidate_revision;
 }
 
 } // namespace oly::memory

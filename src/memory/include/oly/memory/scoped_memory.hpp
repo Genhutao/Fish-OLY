@@ -106,6 +106,39 @@ struct MemoryScopeHash {
 
 enum class MemoryKind : std::uint8_t { fact = 1, summary = 2, episode = 3 };
 const char* memory_kind_name(MemoryKind kind) noexcept;
+
+// Retrieval algebra lane selection. lexical is the default and keeps the original
+// five-signal formula byte-identical; hybrid fuses lexical and dense vector lanes via
+// integer Q16.16 RRF and a deterministic rerank blend; vector ranks purely by cosine.
+enum class MemoryRecallMode : std::uint8_t { lexical = 1, hybrid = 2, vector = 3 };
+const char* memory_recall_mode_name(MemoryRecallMode mode) noexcept;
+std::optional<MemoryRecallMode> memory_recall_mode_from_name(std::string_view name) noexcept;
+
+enum class MemoryVectorConsistency : std::uint8_t { best_effort = 1, strict = 2 };
+const char* memory_vector_consistency_name(MemoryVectorConsistency value) noexcept;
+std::optional<MemoryVectorConsistency> memory_vector_consistency_from_name(
+    std::string_view name) noexcept;
+
+// Versioned embedding model identity; dimension count is fixed per profile.
+struct MemoryEmbeddingProfile {
+    std::string model_id;
+    std::string model_version{"v1"};
+    std::uint32_t dimensions{256};
+
+    friend bool operator==(const MemoryEmbeddingProfile&, const MemoryEmbeddingProfile&) =
+        default;
+};
+
+inline constexpr std::uint32_t default_memory_rrf_k = 60;
+inline constexpr std::uint32_t min_memory_embedding_dimensions = 8;
+inline constexpr std::uint32_t max_memory_embedding_dimensions = 4096;
+// Rerank v1 hybrid blend weights (sum to 65536): RRF prior, dense cosine, base 5-signal.
+inline constexpr std::uint32_t memory_rerank_w_rrf_q16 = 32768;
+inline constexpr std::uint32_t memory_rerank_w_vector_q16 = 16384;
+inline constexpr std::uint32_t memory_rerank_w_base_q16 = 16384;
+static_assert(memory_rerank_w_rrf_q16 + memory_rerank_w_vector_q16 +
+                      memory_rerank_w_base_q16 ==
+                  65536);
 enum class MemoryObjectType : std::uint8_t { entity = 1, literal = 2, time = 3 };
 
 // Versioned structured payload. lexicon_version binds the predicate vocabulary;
@@ -497,6 +530,15 @@ struct MemoryRecallRequest {
     // scope.owner is always the data owner being queried.
     PrincipalId requester{};
     std::optional<MemoryShareId> share_grant;
+    // Vector/hybrid retrieval options (mode=lexical keeps all of these inert).
+    MemoryRecallMode mode{MemoryRecallMode::lexical};
+    MemoryVectorConsistency vector_consistency{MemoryVectorConsistency::best_effort};
+    std::optional<MemoryEmbeddingProfile> embedding_profile;
+    // Optional precomputed query vector (avoids provider call when supplied).
+    std::optional<std::vector<double>> query_embedding;
+    std::uint32_t rrf_k{default_memory_rrf_k};
+    std::uint32_t vector_candidate_limit{256};
+    std::uint32_t lexical_weight_q16{32768};
 };
 
 struct MemoryTermFrequency {
@@ -515,6 +557,13 @@ struct MemoryScoreBreakdown {
     std::uint32_t structure_q16{};
     std::uint32_t total_q16{};
     std::vector<std::string> matched_terms;
+    // Vector/hybrid fields (all zero/default in pure lexical mode; base_total_q16 always
+    // equals the original five-signal total).
+    std::uint32_t base_total_q16{};
+    std::uint32_t vector_q16{};
+    std::int32_t lexical_rank{};
+    std::int32_t vector_rank{};
+    std::uint32_t rrf_q16{};
 
     friend bool operator==(const MemoryScoreBreakdown&, const MemoryScoreBreakdown&) = default;
 };
@@ -550,6 +599,8 @@ struct MemoryQueryStats {
     std::uint64_t rejected_retention{};
     bool truncated{false};
     std::uint64_t rejected_kind{};
+    std::uint32_t vector_coverage_q16{65536};
+    std::uint64_t vector_uncovered_docs{};
 
     friend bool operator==(const MemoryQueryStats&, const MemoryQueryStats&) = default;
 };
@@ -678,6 +729,30 @@ Result<std::vector<lineage::Segment>> memory_visibility_segments(
 
 // Deterministic Q16.16 five-signal scoring for one candidate. Callers apply hard
 // scope/lineage/state/temporal/structure filters before invoking it.
+// Validate profile / finite float vector constraints shared by stores and providers.
+Result<void> validate_memory_embedding_profile(const MemoryEmbeddingProfile& profile);
+Result<void> validate_embedding_values(const std::vector<double>& values,
+                                       std::uint32_t dimensions);
+// Unit cosine mapped to [0, 65536] (cos=-1 -> 0, cos=0 -> 32768, cos=+1 -> 65536) via
+// fixed-order double accumulation and deterministic integer rounding.
+Result<std::uint32_t> memory_cosine_unit_q16(const std::vector<double>& a,
+                                             const std::vector<double>& b);
+// Pure integer Q16.16 reciprocal-rank fusion normalized to [0, 65536] (lane rank 0 = absent).
+std::uint32_t memory_rrf_score_q16(std::int32_t lexical_rank, std::int32_t vector_rank,
+                                   std::uint32_t lexical_weight_q16,
+                                   std::uint32_t vector_weight_q16, std::uint32_t rrf_k);
+std::uint32_t memory_rerank_total_q16(MemoryRecallMode mode, std::uint32_t rrf_q16,
+                                      std::uint32_t vector_q16, std::uint32_t base_total_q16);
+// Deterministic hit comparator shared by in-memory and PostgreSQL recall/explain.
+bool memory_hit_rank_before(const MemoryHit& a, const MemoryHit& b) noexcept;
+
+// Pure shared RRF + deterministic rerank fusion over pre-hard-filtered candidate lists.
+// Returns ranked union WITHOUT applying request.limit (caller sets stats/resizes).
+Result<std::vector<MemoryHit>> fuse_memory_vector_lanes(
+    const std::vector<MemoryRecordView>& lexical_cands,
+    const std::vector<std::pair<MemoryRecordView, std::vector<double>>>& vector_cands,
+    const std::vector<double>& query_vec, const MemoryRecallRequest& request);
+
 Result<MemoryScoreBreakdown> score_memory_record(const MemoryRecordView& record,
                                                   const MemoryRecallRequest& request,
                                                   const std::vector<std::string>& query_terms);

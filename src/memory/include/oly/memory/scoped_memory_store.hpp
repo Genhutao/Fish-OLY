@@ -5,6 +5,7 @@
 #pragma once
 
 #include "oly/memory/scoped_memory.hpp"
+#include "oly/memory/embedding.hpp"
 
 #include <functional>
 #include <memory>
@@ -67,6 +68,17 @@ public:
     virtual Result<MemorySharePage> list_shares(const MemoryShareListRequest&) {
         return unexpected(err("memory.unsupported", "memory shares are not supported"));
     }
+
+    // Dense embedding model-output journal and query-embedding provider injection.
+    virtual Result<std::vector<MemoryEmbeddingSample>> list_pending_embeddings(
+        const MemoryEmbeddingPendingQuery&) {
+        return unexpected(err("memory.unsupported", "memory embeddings are not supported"));
+    }
+    virtual Result<MemoryEmbeddingRecordResult> record_embeddings(
+        const std::vector<MemoryEmbeddingRecord>&) {
+        return unexpected(err("memory.unsupported", "memory embeddings are not supported"));
+    }
+    virtual void set_embedding_provider(std::shared_ptr<const MemoryEmbeddingProvider>) {}
 };
 
 // Reference single-process implementation. Not thread-safe; callers serialize it.
@@ -107,6 +119,11 @@ public:
     Result<MemoryShareGrant> get_share(const MemoryShareGetRequest& request) override;
     Result<MemorySharePage> list_shares(
         const MemoryShareListRequest& request) override;
+    Result<std::vector<MemoryEmbeddingSample>> list_pending_embeddings(
+        const MemoryEmbeddingPendingQuery& query) override;
+    Result<MemoryEmbeddingRecordResult> record_embeddings(
+        const std::vector<MemoryEmbeddingRecord>& records) override;
+    void set_embedding_provider(std::shared_ptr<const MemoryEmbeddingProvider> provider) override;
 
 private:
     struct Impl;

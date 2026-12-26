@@ -1,6 +1,8 @@
 // F3 scoped-memory HTTP e2e: real server -> CellServiceGateway -> CellService ->
 // PostgreSQL memory authority/projection. OLY_PG_DSN is required for this suite.
 #include "support/world_pg_fixture.hpp"
+#include "support/http_test_server.hpp"
+#include <oly/memory/embedding.hpp>
 
 #include <oly/api/server.hpp>
 #include <oly/app/cell_service_gateway.hpp>
@@ -1224,4 +1226,134 @@ TEST_CASE("F3 memory HTTP cross-owner shares enforce dual bits narrowing and rev
                                                   std::nullopt),
                            "mem-a-read"),
                   403, "insufficient_scope");
+}
+
+
+TEST_CASE("F3 memory HTTP hybrid and vector recall with real provider and journaled vectors",
+          "[integration][api][cell][memory][memory_vector]") {
+    auto pg = PgFixture::open();
+    REQUIRE(pg != nullptr);
+    MemoryApiFixture api{*pg};
+
+    constexpr std::uint32_t dims = 16;
+    oly::test::HttpTestServer server{[&](const oly::test::HttpTestRequest& req) {
+        bj::value parsed = bj::parse(req.body);
+        const auto& inputs = parsed.as_object().at("input").as_array();
+        bj::array data;
+        for (std::size_t i = 0; i < inputs.size(); ++i) {
+            std::string text;
+            const auto& sv = inputs[i].as_string();
+            text.assign(sv.data(), sv.size());
+            std::vector<double> vec(dims, 0.0);
+            if (text.find("rocket") != std::string::npos ||
+                text.find("orbit") != std::string::npos ||
+                text.find("telescope") != std::string::npos) {
+                vec[0] = 1.0;
+            } else {
+                vec[5] = 1.0;
+            }
+            bj::array emb;
+            for (double x : vec) emb.push_back(x);
+            bj::object item;
+            item["index"] = static_cast<std::int64_t>(i);
+            item["embedding"] = std::move(emb);
+            data.push_back(std::move(item));
+        }
+        bj::object root;
+        root["data"] = std::move(data);
+        return oly::test::HttpTestReply{200, "application/json", {}, bj::serialize(root), {}};
+    }};
+    REQUIRE(server.start());
+    memory::HttpEmbeddingOptions hopts;
+    hopts.url = server.base_url() + "/v1/embeddings";
+    hopts.model_id = "http-test-embed";
+    hopts.model_version = "v1";
+    hopts.dimensions = dims;
+    auto provider = std::make_shared<memory::HttpMemoryEmbeddingProvider>(hopts);
+
+    // Unconfigured provider fails closed on vector recall with 503.
+    const auto base_q = api.scoped_query(api.persona_a.str(), api.session_a.str());
+    require_error(api.get(api.memories_path("/recall") + base_q +
+                              "&q=rocket&mode=vector", "mem-a-read"),
+                  503, "memory.embedding_unavailable");
+
+    api.store->set_embedding_provider(provider);
+
+    const auto put = [&](std::string content) {
+        const auto mid = pg->next_id<MemoryId>();
+        auto body = api.put_body(mid, pg->next_id<CommandId>(), std::move(content));
+        body_at(api.post(api.memories_path(), body, "mem-a-reply"), 201);
+        return mid;
+    };
+    const auto rocket = put("rocket launch orbit");
+    put("pasta dinner recipe");
+
+    // Embed active docs via the same pending -> provider -> journal pipeline.
+    memory::MemoryEmbeddingPendingQuery pq;
+    pq.tenant = api.tenant;
+    pq.profile = provider->profile();
+    pq.limit = 16;
+    auto pending = api.store->list_pending_embeddings(pq);
+    INFO("pending embeddings error: "
+         << (pending ? std::string{} : pending.error().code + " " + pending.error().message));
+    REQUIRE(pending.has_value());
+    REQUIRE(pending->size() == 2);
+    std::vector<std::string_view> texts;
+    for (const auto& item : *pending) texts.push_back(item.content);
+    auto vectors = provider->embed(texts);
+    REQUIRE(vectors.has_value());
+    std::vector<memory::MemoryEmbeddingRecord> records;
+    for (std::size_t i = 0; i < pending->size(); ++i) {
+        memory::MemoryEmbeddingRecord r;
+        r.scope = (*pending)[i].scope;
+        r.memory = (*pending)[i].memory;
+        r.candidate_revision = (*pending)[i].candidate_revision;
+        r.overlay_revision = (*pending)[i].overlay_revision;
+        r.profile = provider->profile();
+        r.content = (*pending)[i].content;
+        r.values = (*vectors)[i];
+        records.push_back(std::move(r));
+    }
+    auto rec_res = api.store->record_embeddings(records);
+    REQUIRE(rec_res.has_value());
+    CHECK(rec_res->inserted == 2);
+
+    // Pure vector recall finds rocket for "telescope" despite zero lexical term overlap.
+    const auto vrec = body_at(
+        api.get(api.memories_path("/recall") + base_q +
+                    "&q=telescope&mode=vector&reference_time_ms=100000",
+                "mem-a-read"),
+        200);
+    CHECK(jstr(vrec.at("mode")) == "vector");
+    REQUIRE(!vrec.at("hits").as_array().empty());
+    const auto& top = vrec.at("hits").as_array()[0].as_object();
+    CHECK(jstr(top.at("memory")) == rocket.str());
+    CHECK(top.at("score").as_object().at("vector_q16").to_number<std::uint64_t>() > 65000);
+    CHECK(top.at("score").as_object().at("base_total_q16").is_number());
+    CHECK(vrec.at("stats").at("vector_coverage_q16").to_number<std::uint64_t>() == 65536);
+
+    const auto hrec = body_at(
+        api.get(api.memories_path("/recall") + base_q +
+                    "&q=telescope&mode=hybrid&reference_time_ms=100000",
+                "mem-a-read"),
+        200);
+    CHECK(jstr(hrec.at("mode")) == "hybrid");
+    CHECK(!hrec.at("hits").as_array().empty());
+    const auto hexp = body_at(
+        api.get(api.memories_path("/explain") + base_q +
+                    "&q=telescope&mode=hybrid&reference_time_ms=100000",
+                "mem-a-read"),
+        200);
+    CHECK(jstr(hexp.at("mode")) == "hybrid");
+    CHECK(hexp.at("recall").at("hits") == hrec.at("hits"));
+
+    for (const std::string bad : {
+             "mode=", "mode=bogus", "vector_consistency=", "vector_consistency=weak",
+             "rrf_k=0", "vector_candidate_limit=0", "lexical_weight_q16=70000"}) {
+        require_error(api.get(api.memories_path("/recall") + base_q + "&q=rocket&" + bad,
+                              "mem-a-read"),
+                      400, "validation_failed");
+    }
+    api.store->set_embedding_provider(nullptr);
+    server.stop();
 }

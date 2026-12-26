@@ -19,6 +19,7 @@
 #endif
 #if defined(OLY_HAS_DIRECTOR_MEMORY_WORKER)
 #include <oly/app/director_memory_reconcile_worker.hpp>
+#include <oly/app/memory_embedding_worker.hpp>
 #endif
 #if defined(OLY_HAS_AUTONOMY_WORKER)
 #include <oly/app/autonomy_worker.hpp>
@@ -98,6 +99,54 @@ std::size_t size_from_env(const char* name, const std::size_t def,
     return app::startup::unsigned_or_default<std::size_t>(name, std::getenv(name), def, lo, hi);
 }
 
+bool http_embedding_env_any() {
+    for (const char* name : {
+             "OLY_MEMORY_EMBEDDING_URL", "OLY_MEMORY_EMBEDDING_MODEL",
+             "OLY_MEMORY_EMBEDDING_MODEL_VERSION", "OLY_MEMORY_EMBEDDING_DIMENSIONS",
+             "OLY_MEMORY_EMBEDDING_API_KEY", "OLY_MEMORY_EMBEDDING_BATCH",
+             "OLY_MEMORY_EMBEDDING_INTERVAL_MS", "OLY_MEMORY_EMBEDDING_TIMEOUT_MS",
+             "OLY_MEMORY_EMBEDDING_CA_FILE", "OLY_MEMORY_EMBEDDING_POOL_SIZE"}) {
+        if (std::getenv(name) != nullptr) return true;
+    }
+    return false;
+}
+
+std::shared_ptr<memory::HttpMemoryEmbeddingProvider> http_embedding_provider_from_env() {
+    if (!http_embedding_env_any()) return nullptr;
+    const char* url = std::getenv("OLY_MEMORY_EMBEDDING_URL");
+    if (url == nullptr || *url == '\0') {
+        app::startup::reject("OLY_MEMORY_EMBEDDING_URL",
+                             "is required when OLY_MEMORY_EMBEDDING_* options are set");
+    }
+    const char* model = std::getenv("OLY_MEMORY_EMBEDDING_MODEL");
+    if (model == nullptr || *model == '\0') {
+        app::startup::reject("OLY_MEMORY_EMBEDDING_MODEL", "is required");
+    }
+    if (std::getenv("OLY_MEMORY_EMBEDDING_DIMENSIONS") == nullptr) {
+        app::startup::reject("OLY_MEMORY_EMBEDDING_DIMENSIONS", "is required");
+    }
+    memory::HttpEmbeddingOptions opts;
+    opts.url = url;
+    opts.model_id = model;
+    const char* mv = std::getenv("OLY_MEMORY_EMBEDDING_MODEL_VERSION");
+    opts.model_version = mv != nullptr ? mv : "v1";
+    opts.dimensions = static_cast<std::uint32_t>(
+        size_from_env("OLY_MEMORY_EMBEDDING_DIMENSIONS", 0, 8, 4096));
+    if (const char* key = std::getenv("OLY_MEMORY_EMBEDDING_API_KEY")) opts.api_key = key;
+    if (const char* ca = std::getenv("OLY_MEMORY_EMBEDDING_CA_FILE")) {
+        opts.ca_file = std::filesystem::path{ca};
+    }
+    opts.max_batch = static_cast<std::uint32_t>(
+        size_from_env("OLY_MEMORY_EMBEDDING_BATCH",
+                      memory::default_memory_embedding_batch, 1, 32));
+    opts.timeout = std::chrono::milliseconds{
+        size_from_env("OLY_MEMORY_EMBEDDING_TIMEOUT_MS", 5000, 100, 30000)};
+    if (auto valid = memory::validate_http_embedding_options(opts); !valid) {
+        app::startup::reject("OLY_MEMORY_EMBEDDING_URL", valid.error().code);
+    }
+    return std::make_shared<memory::HttpMemoryEmbeddingProvider>(std::move(opts));
+}
+
 const char* configured_cell_dsn() {
     const char* dsn = std::getenv("OLY_CELL_DSN");
     if (dsn != nullptr) {
@@ -132,7 +181,12 @@ const char* configured_cell_dsn() {
              "OLY_AUTONOMY_ACTOR", "OLY_AUTONOMY_WORLD", "OLY_AUTONOMY_INTERVAL_MS",
              "OLY_AUTONOMY_TICKS", "OLY_AUTONOMY_SESSIONS", "OLY_AUTONOMY_PENDING_LIMIT",
              "OLY_AUTONOMY_MAX_OUTPUT_BYTES", "OLY_AUTONOMY_MAX_STEP_ATTEMPTS",
-             "OLY_AUTONOMY_RECALL_LIMIT", "OLY_AUTONOMY_MEMORY_WRITEBACK"}) {
+             "OLY_AUTONOMY_RECALL_LIMIT", "OLY_AUTONOMY_MEMORY_WRITEBACK",
+             "OLY_MEMORY_EMBEDDING_URL", "OLY_MEMORY_EMBEDDING_MODEL",
+             "OLY_MEMORY_EMBEDDING_MODEL_VERSION", "OLY_MEMORY_EMBEDDING_DIMENSIONS",
+             "OLY_MEMORY_EMBEDDING_API_KEY", "OLY_MEMORY_EMBEDDING_BATCH",
+             "OLY_MEMORY_EMBEDDING_INTERVAL_MS", "OLY_MEMORY_EMBEDDING_TIMEOUT_MS",
+             "OLY_MEMORY_EMBEDDING_CA_FILE", "OLY_MEMORY_EMBEDDING_POOL_SIZE"}) {
         if (std::getenv(name) != nullptr) {
             app::startup::reject("OLY_CELL_DSN", std::string{"is required when "} + name + " is set");
         }
@@ -371,6 +425,7 @@ void configure_cell(api::ServerConfig& cfg, const std::uint16_t port,
         memory_options.pool_size = static_cast<int>(
             size_from_env("OLY_MEMORY_POOL_SIZE", 4, 1, 16));
         memory_options.pool_acquire_timeout_ms = options.store.pool_acquire_timeout_ms;
+        memory_options.embedding_provider = http_embedding_provider_from_env();
         auto store = memory_pg::PostgresMemoryStore::open(std::move(memory_options));
         if (!store) {
             app::startup::reject("OLY_MEMORY_DSN",
@@ -1262,6 +1317,71 @@ int run_server(const int argc, char** argv) {
     }
 #endif
 
+    std::size_t memory_embedding_worker_threads = 0;
+    std::optional<obs::Histogram> memory_embedding_tick_histogram_storage;
+    std::shared_ptr<std::atomic<obs::Histogram*>> memory_embedding_tick_histogram_target;
+    std::unique_ptr<app::MemoryEmbeddingWorker> memory_embedding_worker;
+#if defined(OLY_HAS_MEMORY_EMBEDDING_WORKER)
+    if (http_embedding_env_any()) {
+        if (std::getenv("OLY_MEMORY_DSN") == nullptr) {
+            app::startup::reject("OLY_MEMORY_EMBEDDING_URL", "requires OLY_MEMORY_DSN");
+        }
+        auto provider = http_embedding_provider_from_env();
+        const auto tenant = cell::TenantId::from_string(cfg.cell.tenant);
+        if (!tenant || tenant->is_nil()) {
+            app::startup::reject("OLY_CELL_TENANT", "must be a non-nil ULID");
+        }
+        memory_pg::PostgresMemoryStoreOptions mem_opts;
+        mem_opts.connection_string = std::getenv("OLY_MEMORY_DSN");
+        mem_opts.pool_size = static_cast<int>(
+            size_from_env("OLY_MEMORY_EMBEDDING_POOL_SIZE", 2, 1, 16));
+        auto emb_store = memory_pg::PostgresMemoryStore::open(std::move(mem_opts));
+        if (!emb_store) {
+            app::startup::reject("OLY_MEMORY_EMBEDDING_URL",
+                                 "cannot open worker memory store: " +
+                                     emb_store.error().code);
+        }
+        app::MemoryEmbeddingWorkerOptions worker_options;
+        worker_options.tenant = *tenant;
+        worker_options.profile = provider->profile();
+        worker_options.batch_limit = static_cast<std::uint32_t>(
+            size_from_env("OLY_MEMORY_EMBEDDING_BATCH",
+                          memory::default_memory_embedding_batch, 1, 32));
+        worker_options.interval = std::chrono::milliseconds{
+            size_from_env("OLY_MEMORY_EMBEDDING_INTERVAL_MS", 1000, 10, 3600000)};
+        memory_embedding_tick_histogram_target =
+            std::make_shared<std::atomic<obs::Histogram*>>(nullptr);
+        worker_options.on_tick = [target = memory_embedding_tick_histogram_target](
+                                     std::chrono::microseconds elapsed) {
+            auto* histogram = target->load(std::memory_order_acquire);
+            if (histogram == nullptr) return;
+            const auto micros = elapsed.count();
+            histogram->observe_micros(micros > 0 ? static_cast<std::uint64_t>(micros)
+                                                 : std::uint64_t{0});
+        };
+        const auto batch_log = worker_options.batch_limit;
+        const auto interval_log = worker_options.interval.count();
+        const std::string model_log = worker_options.profile.model_id;
+        auto worker = std::make_unique<app::MemoryEmbeddingWorker>(
+            std::shared_ptr<memory::ScopedMemoryStore>{std::move(*emb_store)},
+            std::move(provider), std::move(worker_options));
+        auto started = worker->start();
+        if (!started) {
+            app::startup::reject("OLY_MEMORY_EMBEDDING_URL", started.error().code);
+        }
+        memory_embedding_worker = std::move(worker);
+        memory_embedding_worker_threads = memory_embedding_worker ? 1 : 0;
+        OLY_LOG_INFO(app,
+                     "memory embedding worker enabled model={} batch={} interval_ms={}",
+                     model_log, batch_log, interval_log);
+    }
+#else
+    if (http_embedding_env_any()) {
+        app::startup::reject("OLY_MEMORY_EMBEDDING_URL",
+                             "is set but this build has no memory embedding worker");
+    }
+#endif
+
     // Optional autonomy executor worker (F5++++++). It closes the loop from the
     // persisted director turn ledger through durable pure-text model tasks back into the
     // session timeline and cursor. Without an explicit actor and world it stays off
@@ -1426,6 +1546,19 @@ int run_server(const int argc, char** argv) {
                 const auto diagnostics = raw->diagnostics();
                 if (diagnostics.degraded()) {
                     return {false, "director.memory_reconcile_failed"};
+                }
+                return {};
+            }});
+    }
+#endif
+#if defined(OLY_HAS_MEMORY_EMBEDDING_WORKER)
+    if (memory_embedding_worker) {
+        auto* raw = memory_embedding_worker.get();
+        cfg.readiness_probes.push_back(api::ReadinessProbe{
+            "memory_embedding_worker", [raw]() -> api::ReadinessProbeResult {
+                if (!raw->running()) return {false, "memory.embedding_worker_stopped"};
+                if (raw->diagnostics().degraded()) {
+                    return {false, "memory.embedding_worker_failed"};
                 }
                 return {};
             }});
@@ -1625,6 +1758,62 @@ int run_server(const int argc, char** argv) {
         } else {
             OLY_LOG_WARN(app, "metric registration failed name={} code={}",
                          "oly_director_memory_reconcile_worker_tick_duration_seconds",
+                         registered.error().code);
+        }
+    }
+#endif
+#if defined(OLY_HAS_MEMORY_EMBEDDING_WORKER)
+    if (memory_embedding_worker) {
+        auto* raw = memory_embedding_worker.get();
+        const auto add = [&](const char* name, const char* help,
+                             std::function<std::uint64_t()> observe) {
+            if (auto r = s.metrics().add_observed_counter(name, help, observe); !r) {
+                OLY_LOG_WARN(app, "metric registration failed name={} code={}", name,
+                             r.error().code);
+            }
+        };
+        const auto add_gauge = [&](const char* name, const char* help,
+                                   std::function<std::uint64_t()> observe) {
+            if (auto r = s.metrics().add_observed_gauge(name, help, observe); !r) {
+                OLY_LOG_WARN(app, "metric registration failed name={} code={}", name,
+                             r.error().code);
+            }
+        };
+        add("oly_memory_embedding_worker_ticks_total",
+            "Memory embedding worker batches attempted",
+            [raw] { return raw->diagnostics().ticks; });
+        add("oly_memory_embedding_worker_items_total",
+            "Pending memory documents inspected by embedding worker",
+            [raw] { return raw->diagnostics().items; });
+        add("oly_memory_embedding_worker_embedded_total",
+            "New embedding model output vectors recorded in journal",
+            [raw] { return raw->diagnostics().embedded; });
+        add("oly_memory_embedding_worker_deduplicated_total",
+            "Embedding records deduplicated by journal primary key",
+            [raw] { return raw->diagnostics().deduplicated; });
+        add("oly_memory_embedding_worker_failed_total",
+            "Memory embedding worker failed batches",
+            [raw] { return raw->diagnostics().failed; });
+        add("oly_memory_embedding_worker_provider_failures_total",
+            "Embedding provider call failures in background worker",
+            [raw] { return raw->diagnostics().provider_failures; });
+        add_gauge("oly_memory_embedding_worker_degraded",
+                  "1 when the last memory embedding batch failed",
+                  [raw] { return raw->diagnostics().degraded() ? 1u : 0u; });
+        if (auto registered = s.metrics().add_histogram(
+                "oly_memory_embedding_worker_tick_duration_seconds",
+                "Memory embedding derivation batch duration in seconds",
+                obs::kDefaultLatencyBucketsMicros);
+            registered) {
+            memory_embedding_tick_histogram_storage.emplace(*registered);
+            if (memory_embedding_tick_histogram_target) {
+                memory_embedding_tick_histogram_target->store(
+                    &*memory_embedding_tick_histogram_storage,
+                    std::memory_order_release);
+            }
+        } else {
+            OLY_LOG_WARN(app, "metric registration failed name={} code={}",
+                         "oly_memory_embedding_worker_tick_duration_seconds",
                          registered.error().code);
         }
     }
@@ -1938,7 +2127,8 @@ int run_server(const int argc, char** argv) {
                                                        entitlement_worker_threads,
                                                        autonomy_worker_threads,
                                                        oidc_io_threads,
-                                                       director_memory_worker_threads);
+                                                       director_memory_worker_threads,
+                                                       memory_embedding_worker_threads);
         const auto bad = budget.check(1, cfg.api_io_threads, cfg.session_loops, 1, 1, 1,
                                      gdeps.loop_count, llm_io_threads, compute_threads, 1,
                                      cfg.snapshot_period_ms != 0 ? 1 : 0, archive_threads,
@@ -1950,7 +2140,8 @@ int run_server(const int argc, char** argv) {
                                      entitlement_worker_threads,
                                      autonomy_worker_threads,
                                      oidc_io_threads,
-                                     director_memory_worker_threads);
+                                     director_memory_worker_threads,
+                                     memory_embedding_worker_threads);
         for (const auto& r : budget.rows) {
             OLY_LOG_INFO(app, "budget thread={} n={} note={}", r.name, r.n, r.note);
         }
@@ -2020,6 +2211,9 @@ int run_server(const int argc, char** argv) {
 #endif
 #if defined(OLY_HAS_DIRECTOR_MEMORY_WORKER)
     if (director_memory_reconcile_worker) director_memory_reconcile_worker->stop();
+#endif
+#if defined(OLY_HAS_MEMORY_EMBEDDING_WORKER)
+    if (memory_embedding_worker) memory_embedding_worker->stop();
 #endif
 #if defined(OLY_HAS_AUTONOMY_WORKER)
     if (autonomy_worker) autonomy_worker->stop();

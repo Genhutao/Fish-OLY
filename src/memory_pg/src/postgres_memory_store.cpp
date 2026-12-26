@@ -2146,7 +2146,8 @@ struct PostgresMemoryStore::Impl {
                               const MemoryRecallRequest& request,
                               const std::vector<std::string>& terms,
                               std::uint32_t row_limit, std::int64_t retention_ms,
-                              std::int64_t retention_now_ms) {
+                              std::int64_t retention_now_ms,
+                              const MemoryEmbeddingProfile* vector_profile = nullptr) {
         params = Params{};
         append_scope_params(params, scope);
         params.add_u64(segment.from_seq);
@@ -2158,12 +2159,27 @@ struct PostgresMemoryStore::Impl {
             "d.valid_from_ms, d.valid_to_ms, d.observed_at_ms, d.candidate_confidence, "
             "d.candidate_importance, d.overlay_importance, d.decay_half_life_ms, "
             "d.source_seq, d.kind, d.inducer_version, h.overlay_op, h.overlay_deleted, "
-            "h.overlay_content, h.overlay_merge_target, h.overlay_importance "
-            "FROM oly_cell.memory_search_docs d JOIN oly_cell.memory_heads h "
-            "ON h.tenant_id = d.tenant_id AND h.world_id = d.world_id "
-            "AND h.owner_id = d.owner_id AND h.persona_id = d.persona_id "
-            "AND h.session_id = d.session_id AND h.memory_id = d.memory_id "
-            "WHERE d.tenant_id = $1 AND d.world_id = $2 AND d.owner_id = $3 "
+            "h.overlay_content, h.overlay_merge_target, h.overlay_importance ";
+        if (vector_profile != nullptr) sql += ", e.vector ";
+        sql += "FROM oly_cell.memory_search_docs d JOIN oly_cell.memory_heads h "
+               "ON h.tenant_id = d.tenant_id AND h.world_id = d.world_id "
+               "AND h.owner_id = d.owner_id AND h.persona_id = d.persona_id "
+               "AND h.session_id = d.session_id AND h.memory_id = d.memory_id ";
+        if (vector_profile != nullptr) {
+            const std::size_t m1 = params.size() + 1;
+            params.add(vector_profile->model_id);
+            const std::size_t m2 = params.size() + 1;
+            params.add(vector_profile->model_version);
+            sql += "JOIN oly_cell.memory_embedding_records e ON e.tenant_id = d.tenant_id "
+                   "AND e.world_id = d.world_id AND e.owner_id = d.owner_id "
+                   "AND e.persona_id = d.persona_id AND e.session_id = d.session_id "
+                   "AND e.memory_id = d.memory_id "
+                   "AND e.candidate_revision = d.candidate_revision "
+                   "AND e.overlay_revision = d.overlay_revision "
+                   "AND e.model_id = $" + std::to_string(m1) +
+                   " AND e.model_version = $" + std::to_string(m2) + " ";
+        }
+        sql += "WHERE d.tenant_id = $1 AND d.world_id = $2 AND d.owner_id = $3 "
             "AND d.persona_id = $4 AND d.session_id = $5 AND d.source_seq >= $6 "
             "AND d.source_seq <= $7 AND d.state = 'active' AND h.effective_state = 'active' "
             "AND h.latest_revision = d.candidate_revision "
@@ -2295,11 +2311,158 @@ struct PostgresMemoryStore::Impl {
         return view;
     }
 
+    void set_embedding_provider(std::shared_ptr<const MemoryEmbeddingProvider> provider) {
+        options.embedding_provider = std::move(provider);
+    }
+
+    Result<std::vector<MemoryEmbeddingSample>> list_pending_embeddings(
+        const MemoryEmbeddingPendingQuery& query) {
+        auto valid = validate_memory_embedding_pending_query(query);
+        if (!valid) return unexpected(valid.error());
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        Params params;
+        params.add_id(query.tenant);
+        if (query.world) params.add_id(*query.world);
+        else params.add_null();
+        params.add(query.profile.model_id);
+        params.add(query.profile.model_version);
+        params.add_u64(query.limit);
+        const std::string sql =
+            "WITH clock AS (SELECT oly_cell.wall_ms() AS now_ms), cand AS ("
+            "SELECT d.tenant_id, d.world_id, d.owner_id, d.persona_id, d.session_id, "
+            "d.memory_id, d.candidate_revision, d.overlay_revision, d.content, "
+            "d.updated_at_ms, r.recorded_at_ms, c.now_ms, "
+            "COALESCE((SELECT p.retention_ms FROM oly_cell.memory_scope_retention_policies p "
+            "WHERE p.tenant_id = d.tenant_id AND p.world_id = d.world_id "
+            "AND p.owner_id = d.owner_id AND p.persona_id = d.persona_id "
+            "AND p.session_id = d.session_id ORDER BY p.revision DESC LIMIT 1), 0) AS ret_ms "
+            "FROM oly_cell.memory_search_docs d "
+            "JOIN oly_cell.memory_heads h ON h.tenant_id = d.tenant_id "
+            "AND h.world_id = d.world_id AND h.owner_id = d.owner_id "
+            "AND h.persona_id = d.persona_id AND h.session_id = d.session_id "
+            "AND h.memory_id = d.memory_id "
+            "AND h.latest_revision = d.candidate_revision "
+            "AND h.latest_overlay_revision = d.overlay_revision "
+            "JOIN oly_cell.memory_revisions r ON r.tenant_id = d.tenant_id "
+            "AND r.world_id = d.world_id AND r.owner_id = d.owner_id "
+            "AND r.persona_id = d.persona_id AND r.session_id = d.session_id "
+            "AND r.memory_id = d.memory_id AND r.revision = h.latest_revision "
+            "CROSS JOIN clock c "
+            "WHERE d.tenant_id = $1 AND ($2::bytea IS NULL OR d.world_id = $2::bytea) "
+            "AND d.state = 'active' AND h.effective_state = 'active' "
+            "AND NOT EXISTS (SELECT 1 FROM oly_cell.memory_forgets f "
+            "WHERE f.tenant_id = d.tenant_id AND f.world_id = d.world_id "
+            "AND f.owner_id = d.owner_id AND f.persona_id = d.persona_id "
+            "AND f.session_id = d.session_id AND f.memory_id = d.memory_id) "
+            "AND NOT EXISTS (SELECT 1 FROM oly_cell.memory_embedding_records j "
+            "WHERE j.tenant_id = d.tenant_id AND j.world_id = d.world_id "
+            "AND j.owner_id = d.owner_id AND j.persona_id = d.persona_id "
+            "AND j.session_id = d.session_id AND j.memory_id = d.memory_id "
+            "AND j.candidate_revision = d.candidate_revision "
+            "AND j.overlay_revision = d.overlay_revision "
+            "AND j.model_id = $3 AND j.model_version = $4)"
+            ") SELECT tenant_id, world_id, owner_id, persona_id, session_id, memory_id, "
+            "candidate_revision, overlay_revision, content FROM cand "
+            "WHERE ret_ms = 0 OR recorded_at_ms > now_ms - ret_ms "
+            "ORDER BY updated_at_ms ASC, session_id ASC, memory_id ASC LIMIT $5";
+        auto rows = execute(lease->conn, sql, params, "embedding.pending");
+        if (!rows) return unexpected(rows.error());
+        PGresult* r = rows->get();
+        const int n = PQntuples(r);
+        std::vector<MemoryEmbeddingSample> out;
+        out.reserve(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            MemoryEmbeddingSample s;
+            s.scope.tenant = *id_at<cell::TenantId>(r, i, 0);
+            s.scope.world = *id_at<world::WorldId>(r, i, 1);
+            s.scope.owner = *id_at<PrincipalId>(r, i, 2);
+            s.scope.persona = *id_at<PrincipalId>(r, i, 3);
+            s.scope.session = *id_at<SessionId>(r, i, 4);
+            const auto mid = id_at<MemoryId>(r, i, 5);
+            if (!mid || mid->is_nil() || s.scope.tenant.is_nil() || s.scope.world.is_nil() ||
+                s.scope.owner.is_nil() || s.scope.persona.is_nil() ||
+                s.scope.session.is_nil()) {
+                return unexpected(err("memory.storage_corrupt", "pending embedding ids invalid"));
+            }
+            s.memory = *mid;
+            s.candidate_revision = u64_at(r, i, 6);
+            s.overlay_revision = u64_at(r, i, 7);
+            s.content = text_at(r, i, 8);
+            out.push_back(std::move(s));
+        }
+        return out;
+    }
+
+    Result<MemoryEmbeddingRecordResult> record_embeddings(
+        const std::vector<MemoryEmbeddingRecord>& records_in) {
+        if (records_in.size() > 64) {
+            return unexpected(err("memory.invalid_limit", "embedding record batch must be <=64"));
+        }
+        for (const auto& rec : records_in) {
+            auto valid = validate_memory_embedding_record(rec);
+            if (!valid) return unexpected(valid.error());
+        }
+        MemoryEmbeddingRecordResult result;
+        if (records_in.empty()) return result;
+        auto lease = acquire();
+        if (!lease) return unexpected(lease.error());
+        if (auto b = begin_transaction(lease->conn); !b) return unexpected(b.error());
+        const auto fail_tx = [&lease](const oly::Error& e) {
+            (void)cleanup_failed(lease->conn);
+            return unexpected(e);
+        };
+        auto wall = current_wall_ms(lease->conn);
+        if (!wall) return fail_tx(wall.error());
+        for (const auto& rec : records_in) {
+            auto packed = pack_embedding_f32_le(rec.values, rec.profile.dimensions);
+            if (!packed) return fail_tx(packed.error());
+            Params ins = scope_params(rec.scope);
+            ins.add_id(rec.memory);
+            ins.add_u64(rec.candidate_revision);
+            ins.add_u64(rec.overlay_revision);
+            ins.add_content(memory_content_digest(rec.content));
+            ins.add(rec.profile.model_id);
+            ins.add(rec.profile.model_version);
+            ins.add_i64(static_cast<std::int64_t>(rec.profile.dimensions));
+            ins.add_bytes(*packed);
+            ins.add_i64(*wall);
+            auto inserted = execute_share(lease->conn,
+                "INSERT INTO oly_cell.memory_embedding_records (tenant_id, world_id, "
+                "owner_id, persona_id, session_id, memory_id, candidate_revision, "
+                "overlay_revision, content_digest, model_id, model_version, dimensions, "
+                "vector, created_at_ms) SELECT "
+                "$1::oly_cell.id16,$2::oly_cell.id16,$3::oly_cell.id16,"
+                "$4::oly_cell.id16,$5::oly_cell.id16,$6::oly_cell.id16,$7::bigint,"
+                "$8::bigint,$9::oly_cell.digest32,$10::text,$11::text,$12::integer,"
+                "$13::bytea,$14::bigint WHERE NOT EXISTS ("
+                "SELECT 1 FROM oly_cell.memory_forgets f "
+                "WHERE f.tenant_id=$1::oly_cell.id16 AND f.world_id=$2::oly_cell.id16 "
+                "AND f.owner_id=$3::oly_cell.id16 AND f.persona_id=$4::oly_cell.id16 "
+                "AND f.session_id=$5::oly_cell.id16 AND f.memory_id=$6::oly_cell.id16) "
+                "ON CONFLICT DO NOTHING",
+                ins, "embedding.insert");
+            if (!inserted) return fail_tx(inserted.error());
+            const char* tuples = PQcmdTuples(inserted->get());
+            if (tuples != nullptr && std::string_view{tuples} == "1") ++result.inserted;
+            else ++result.deduplicated;
+        }
+        auto committed = commit_transaction(lease->conn);
+        if (!committed) return unexpected(committed.error());
+        return result;
+    }
+
     Result<Evaluation> evaluate(const MemoryRecallRequest& request) {
         auto valid = validate_memory_recall_request(request);
         if (!valid) return unexpected(valid.error());
         auto terms = memory_query_terms(request.query);
         if (!terms) return unexpected(terms.error());
+        std::optional<std::pair<MemoryEmbeddingProfile, std::vector<double>>> vec_query;
+        if (request.mode != MemoryRecallMode::lexical) {
+            auto resolved = resolve_recall_query_vector(request, options.embedding_provider);
+            if (!resolved) return unexpected(resolved.error());
+            vec_query = std::move(*resolved);
+        }
         Evaluation eval;
         eval.terms = *terms;
         eval.recall.stats.query_terms = static_cast<std::uint32_t>(terms->size());
@@ -2463,13 +2626,9 @@ struct PostgresMemoryStore::Impl {
             }
         }
 
-        std::vector<MemoryRecordView> candidates;
         std::uint32_t index_version = memory_index_version;
         std::uint64_t max_watermark = 0;
-        bool truncated = false;
         for (const auto& segment : eval.segments) {
-            MemoryScope scope = request.scope;
-            scope.session = segment.session;
             std::uint64_t segment_watermark = 0;
             std::uint32_t segment_index_version = memory_index_version;
             const auto fresh_it = freshness_map.find(segment.session);
@@ -2488,75 +2647,220 @@ struct PostgresMemoryStore::Impl {
             }
             max_watermark = std::max(max_watermark, segment_watermark);
             index_version = std::max(index_version, segment_index_version);
-            std::int64_t retention_ms = 0;
-            const auto ret_it = retention_map.find(segment.session);
-            if (ret_it != retention_map.end()) retention_ms = ret_it->second;
-            Params params;
-            const std::uint32_t row_limit = request.candidate_limit + 1;
-            const std::string sql =
-                candidate_sql(params, scope, segment, request, eval.terms, row_limit,
-                              retention_ms, retention_now);
-            auto rows = execute(lease->conn, sql, params);
-            if (!rows) return fail_tx(rows.error());
-            const int count = PQntuples(rows->get());
-            const int used = std::min<int>(count, static_cast<int>(request.candidate_limit));
-            if (count > used) truncated = true;
-            for (int row = 0; row < used; ++row) {
-                auto view = candidate_view(rows->get(), row, request.scope);
-                if (!view) return fail_tx(view.error());
-                if (request.kind && view->revision.kind != *request.kind) {
-                    return fail_tx(err("memory.storage_corrupt",
-                                       "candidate kind disagrees with filter"));
-                }
-                candidates.push_back(std::move(*view));
-            }
         }
+
+        struct LaneOut {
+            std::vector<MemoryRecordView> views;
+            std::vector<std::vector<double>> vectors;
+            bool truncated{false};
+        };
+        const auto fetch_lane = [&](const std::vector<std::string>& lane_terms,
+                                    std::uint32_t limit,
+                                    const MemoryEmbeddingProfile* vprof) -> Result<LaneOut> {
+            LaneOut out;
+            std::vector<LaneOut> per_seg;
+            for (const auto& segment : eval.segments) {
+                MemoryScope scope = request.scope;
+                scope.session = segment.session;
+                std::int64_t retention_ms = 0;
+                const auto ret_it = retention_map.find(segment.session);
+                if (ret_it != retention_map.end()) retention_ms = ret_it->second;
+                Params params;
+                const std::uint32_t row_limit = limit + 1;
+                const std::string sql = candidate_sql(
+                    params, scope, segment, request, lane_terms, row_limit,
+                    retention_ms, retention_now, vprof);
+                auto rows = execute(lease->conn, sql, params);
+                if (!rows) return unexpected(rows.error());
+                const int count = PQntuples(rows->get());
+                const int used = std::min<int>(count, static_cast<int>(limit));
+                if (count > used) out.truncated = true;
+                LaneOut seg_out;
+                for (int row = 0; row < used; ++row) {
+                    auto view = candidate_view(rows->get(), row, request.scope);
+                    if (!view) return unexpected(view.error());
+                    if (request.kind && view->revision.kind != *request.kind) {
+                        return unexpected(err("memory.storage_corrupt",
+                                              "candidate kind disagrees with filter"));
+                    }
+                    if (vprof != nullptr) {
+                        const auto raw_vec = bytea_at(rows->get(), row, 28);
+                        auto vals = unpack_embedding_f32_le(raw_vec);
+                        if (!vals || vals->size() != vprof->dimensions) {
+                            return unexpected(err("memory.storage_corrupt",
+                                                  "stored embedding vector length invalid"));
+                        }
+                        seg_out.vectors.push_back(std::move(*vals));
+                    }
+                    seg_out.views.push_back(std::move(*view));
+                }
+                per_seg.push_back(std::move(seg_out));
+            }
+            // Flatten segment order preserving per-segment pre-limit then global order.
+            for (auto& so : per_seg) {
+                for (std::size_t k = 0; k < so.views.size(); ++k) {
+                    out.views.push_back(std::move(so.views[k]));
+                    if (vprof != nullptr) out.vectors.push_back(std::move(so.vectors[k]));
+                }
+            }
+            const auto cmp_views = [](const MemoryRecordView& a, const MemoryRecordView& b) {
+                if (a.revision.observed_at_ms != b.revision.observed_at_ms) {
+                    return a.revision.observed_at_ms > b.revision.observed_at_ms;
+                }
+                if (a.memory != b.memory) return a.memory < b.memory;
+                return a.scope.session < b.scope.session;
+            };
+            if (out.views.size() > limit) {
+                if (vprof != nullptr) {
+                    std::vector<std::size_t> order(out.views.size());
+                    for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+                    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+                        return cmp_views(out.views[a], out.views[b]);
+                    });
+                    std::vector<MemoryRecordView> v2(limit);
+                    std::vector<std::vector<double>> e2(limit);
+                    for (std::size_t i = 0; i < limit; ++i) {
+                        v2[i] = std::move(out.views[order[i]]);
+                        e2[i] = std::move(out.vectors[order[i]]);
+                    }
+                    out.views = std::move(v2);
+                    out.vectors = std::move(e2);
+                } else {
+                    std::sort(out.views.begin(), out.views.end(), cmp_views);
+                    out.views.resize(limit);
+                }
+                out.truncated = true;
+            }
+            return out;
+        };
+
+        if (request.mode == MemoryRecallMode::lexical) {
+            auto lane = fetch_lane(eval.terms, request.candidate_limit, nullptr);
+            if (!lane) return fail_tx(lane.error());
+            auto ended = execute_simple(lease->conn, "COMMIT");
+            if (!ended) return unexpected(ended.error());
+            const auto& candidates = lane->views;
+            std::vector<MemoryHit> hits;
+            for (const auto& candidate : candidates) {
+                auto score = score_memory_record(candidate, request, eval.terms);
+                if (!score) return unexpected(score.error());
+                MemoryHit hit;
+                hit.scope = candidate.scope;
+                hit.memory = candidate.memory;
+                hit.candidate_revision = candidate.candidate_revision;
+                hit.overlay_revision = candidate.overlay.revision;
+                hit.overlay_base_revision = candidate.overlay.base_candidate_revision;
+                hit.content = candidate.effective_content;
+                hit.effective_importance = candidate.effective_importance;
+                hit.state = candidate.effective_state;
+                hit.reviewed = candidate.reviewed;
+                hit.score = *score;
+                hit.kind = candidate.revision.kind;
+                hits.push_back(std::move(hit));
+            }
+            std::sort(hits.begin(), hits.end(), memory_hit_rank_before);
+            if (hits.size() > request.limit) hits.resize(request.limit);
+            eval.recall.hits = std::move(hits);
+            eval.recall.stats.index_version = index_version;
+            eval.recall.stats.watermark = max_watermark;
+            eval.recall.stats.candidates_considered = candidates.size();
+            eval.recall.stats.truncated = lane->truncated;
+            return eval;
+        }
+
+        // Vector or hybrid mode: compute coverage from journal + heads in same snapshot.
+        std::uint64_t total_active = 0;
+        std::uint64_t missing_active = 0;
+        {
+            Params cp;
+            cp.add_id(request.scope.tenant);
+            cp.add_id(request.scope.world);
+            cp.add_id(request.scope.owner);
+            cp.add_id(request.scope.persona);
+            cp.add(vec_query->first.model_id);
+            cp.add(vec_query->first.model_version);
+            std::string in_list;
+            for (std::size_t i = 0; i < eval.segments.size(); ++i) {
+                if (!in_list.empty()) in_list.push_back(',');
+                const std::size_t slot = cp.size() + 1;
+                cp.add_id(eval.segments[i].session);
+                in_list += "$" + std::to_string(slot);
+            }
+            const std::string cov_sql =
+                "SELECT COUNT(*), COUNT(*) FILTER (WHERE j.memory_id IS NULL) "
+                "FROM oly_cell.memory_search_docs d "
+                "JOIN oly_cell.memory_heads h ON h.tenant_id = d.tenant_id "
+                "AND h.world_id = d.world_id AND h.owner_id = d.owner_id "
+                "AND h.persona_id = d.persona_id AND h.session_id = d.session_id "
+                "AND h.memory_id = d.memory_id "
+                "AND h.latest_revision = d.candidate_revision "
+                "AND h.latest_overlay_revision = d.overlay_revision "
+                "LEFT JOIN oly_cell.memory_embedding_records j "
+                "ON j.tenant_id = d.tenant_id AND j.world_id = d.world_id "
+                "AND j.owner_id = d.owner_id AND j.persona_id = d.persona_id "
+                "AND j.session_id = d.session_id AND j.memory_id = d.memory_id "
+                "AND j.candidate_revision = d.candidate_revision "
+                "AND j.overlay_revision = d.overlay_revision "
+                "AND j.model_id = $5 AND j.model_version = $6 "
+                "WHERE d.tenant_id = $1 AND d.world_id = $2 AND d.owner_id = $3 "
+                "AND d.persona_id = $4 AND d.state = 'active' "
+                "AND h.effective_state = 'active' AND d.session_id IN (" + in_list + ") "
+                "AND NOT EXISTS (SELECT 1 FROM oly_cell.memory_forgets f "
+                "WHERE f.tenant_id = d.tenant_id AND f.world_id = d.world_id "
+                "AND f.owner_id = d.owner_id AND f.persona_id = d.persona_id "
+                "AND f.session_id = d.session_id AND f.memory_id = d.memory_id)";
+            auto cov_rows = execute(lease->conn, cov_sql, cp, "embedding.coverage");
+            if (!cov_rows || PQntuples(cov_rows->get()) != 1) {
+                return fail_tx(cov_rows ? err("memory.storage_corrupt", "coverage row missing")
+                                        : cov_rows.error());
+            }
+            total_active = u64_at(cov_rows->get(), 0, 0);
+            missing_active = u64_at(cov_rows->get(), 0, 1);
+        }
+
+        std::vector<std::string> empty_terms;
+        std::vector<MemoryRecordView> lex_views;
+        bool lane_truncated = false;
+        if (request.mode == MemoryRecallMode::hybrid) {
+            auto lex_lane = fetch_lane(eval.terms, request.candidate_limit, nullptr);
+            if (!lex_lane) return fail_tx(lex_lane.error());
+            lex_views = std::move(lex_lane->views);
+            lane_truncated = lane_truncated || lex_lane->truncated;
+        }
+        auto vec_lane = fetch_lane(empty_terms, request.vector_candidate_limit,
+                                   &vec_query->first);
+        if (!vec_lane) return fail_tx(vec_lane.error());
+        lane_truncated = lane_truncated || vec_lane->truncated;
         auto ended = execute_simple(lease->conn, "COMMIT");
         if (!ended) return unexpected(ended.error());
-        if (candidates.size() > request.candidate_limit) {
-            std::sort(candidates.begin(), candidates.end(),
-                      [](const MemoryRecordView& a, const MemoryRecordView& b) {
-                          if (a.revision.observed_at_ms != b.revision.observed_at_ms) {
-                              return a.revision.observed_at_ms > b.revision.observed_at_ms;
-                          }
-                          if (a.memory != b.memory) return a.memory < b.memory;
-                          return a.scope.session < b.scope.session;
-                      });
-            candidates.resize(request.candidate_limit);
-            truncated = true;
+
+        auto& stats = eval.recall.stats;
+        stats.vector_uncovered_docs = missing_active;
+        stats.vector_coverage_q16 =
+            total_active == 0
+                ? 65536u
+                : static_cast<std::uint32_t>(
+                      ((total_active - missing_active) * 65536ull + total_active / 2) /
+                      total_active);
+        if (request.vector_consistency == MemoryVectorConsistency::strict &&
+            stats.vector_uncovered_docs > 0) {
+            return unexpected(err("memory.vector_index_stale",
+                                  "vector embeddings incomplete in visible scopes"));
         }
-        std::vector<MemoryHit> hits;
-        for (const auto& candidate : candidates) {
-            auto score = score_memory_record(candidate, request, eval.terms);
-            if (!score) return unexpected(score.error());
-            MemoryHit hit;
-            hit.scope = candidate.scope;
-            hit.memory = candidate.memory;
-            hit.candidate_revision = candidate.candidate_revision;
-            hit.overlay_revision = candidate.overlay.revision;
-            hit.overlay_base_revision = candidate.overlay.base_candidate_revision;
-            hit.content = candidate.effective_content;
-            hit.effective_importance = candidate.effective_importance;
-            hit.state = candidate.effective_state;
-            hit.reviewed = candidate.reviewed;
-            hit.score = *score;
-            hit.kind = candidate.revision.kind;
-            hits.push_back(std::move(hit));
+        std::vector<std::pair<MemoryRecordView, std::vector<double>>> vec_pairs;
+        vec_pairs.reserve(vec_lane->views.size());
+        for (std::size_t i = 0; i < vec_lane->views.size(); ++i) {
+            vec_pairs.emplace_back(std::move(vec_lane->views[i]),
+                                   std::move(vec_lane->vectors[i]));
         }
-        std::sort(hits.begin(), hits.end(), [](const MemoryHit& a, const MemoryHit& b) {
-            if (a.score.total_q16 != b.score.total_q16) {
-                return a.score.total_q16 > b.score.total_q16;
-            }
-            if (a.memory != b.memory) return a.memory < b.memory;
-            if (a.scope.session != b.scope.session) return a.scope.session < b.scope.session;
-            return a.candidate_revision < b.candidate_revision;
-        });
-        if (hits.size() > request.limit) hits.resize(request.limit);
-        eval.recall.hits = std::move(hits);
-        eval.recall.stats.index_version = index_version;
-        eval.recall.stats.watermark = max_watermark;
-        eval.recall.stats.candidates_considered = candidates.size();
-        eval.recall.stats.truncated = truncated;
+        auto fused = fuse_memory_vector_lanes(lex_views, vec_pairs, vec_query->second, request);
+        if (!fused) return unexpected(fused.error());
+        stats.index_version = index_version;
+        stats.watermark = max_watermark;
+        stats.candidates_considered = fused->size();
+        stats.truncated = lane_truncated || fused->size() > request.limit;
+        if (fused->size() > request.limit) fused->resize(request.limit);
+        eval.recall.hits = std::move(*fused);
         return eval;
     }
 
@@ -2862,6 +3166,21 @@ Result<memory::MemoryShareGrant> PostgresMemoryStore::get_share(
 Result<memory::MemorySharePage> PostgresMemoryStore::list_shares(
     const memory::MemoryShareListRequest& request) {
     return impl_->list_shares(request);
+}
+
+Result<std::vector<memory::MemoryEmbeddingSample>> PostgresMemoryStore::list_pending_embeddings(
+    const memory::MemoryEmbeddingPendingQuery& query) {
+    return impl_->list_pending_embeddings(query);
+}
+
+Result<memory::MemoryEmbeddingRecordResult> PostgresMemoryStore::record_embeddings(
+    const std::vector<memory::MemoryEmbeddingRecord>& records) {
+    return impl_->record_embeddings(records);
+}
+
+void PostgresMemoryStore::set_embedding_provider(
+    std::shared_ptr<const memory::MemoryEmbeddingProvider> provider) {
+    impl_->set_embedding_provider(std::move(provider));
 }
 
 } // namespace oly::memory_pg

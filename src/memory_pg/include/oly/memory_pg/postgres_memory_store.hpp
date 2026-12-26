@@ -24,6 +24,9 @@ struct PostgresMemoryStoreOptions {
     // Fixed slot bound (1..16). Each operation exclusively leases one connection.
     int pool_size{4};
     int pool_acquire_timeout_ms{5000};
+    // Optional query-embedding provider used outside DB transactions when recall
+    // request.mode is hybrid/vector and request does not supply query_embedding.
+    std::shared_ptr<const memory::MemoryEmbeddingProvider> embedding_provider;
 };
 
 class PostgresMemoryStore final : public memory::ScopedMemoryStore {
@@ -67,6 +70,12 @@ public:
         const memory::MemoryShareGetRequest& request) override;
     Result<memory::MemorySharePage> list_shares(
         const memory::MemoryShareListRequest& request) override;
+    Result<std::vector<memory::MemoryEmbeddingSample>> list_pending_embeddings(
+        const memory::MemoryEmbeddingPendingQuery& query) override;
+    Result<memory::MemoryEmbeddingRecordResult> record_embeddings(
+        const std::vector<memory::MemoryEmbeddingRecord>& records) override;
+    void set_embedding_provider(
+        std::shared_ptr<const memory::MemoryEmbeddingProvider> provider) override;
 
 private:
     struct Impl;

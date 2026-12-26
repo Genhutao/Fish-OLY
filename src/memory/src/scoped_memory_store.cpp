@@ -33,6 +33,17 @@ struct ShareKey {
     friend auto operator<=>(const ShareKey&, const ShareKey&) = default;
 };
 
+struct EmbKey {
+    MemoryScope scope;
+    MemoryId memory;
+    std::uint64_t candidate_revision{};
+    std::uint64_t overlay_revision{};
+    std::string model_id;
+    std::string model_version;
+    friend bool operator==(const EmbKey&, const EmbKey&) = default;
+    friend auto operator<=>(const EmbKey&, const EmbKey&) = default;
+};
+
 using ShareCommandKey = std::tuple<cell::TenantId, world::WorldId, CommandId>;
 
 struct ShareReceipt {
@@ -252,6 +263,8 @@ struct InMemoryScopedMemoryStore::Impl {
     std::map<ShareKey, MemoryShareGrant> shares;
     std::map<ShareCommandKey, ShareReceipt> share_issue_receipts;
     std::map<ShareCommandKey, ShareReceipt> share_revoke_receipts;
+    std::map<EmbKey, std::vector<double>> embeddings;
+    std::shared_ptr<const MemoryEmbeddingProvider> embedding_provider;
     std::map<MemoryScope, ScopeMeta> metas;
     std::map<MemoryScope, ScopeIndex> indexes;
     std::function<std::int64_t()> clock;
@@ -874,6 +887,213 @@ struct InMemoryScopedMemoryStore::Impl {
         return page;
     }
 
+    void set_embedding_provider(std::shared_ptr<const MemoryEmbeddingProvider> provider) {
+        embedding_provider = std::move(provider);
+    }
+
+    Result<std::vector<MemoryEmbeddingSample>> list_pending_embeddings(
+        const MemoryEmbeddingPendingQuery& query) {
+        auto valid = validate_memory_embedding_pending_query(query);
+        if (!valid) return unexpected(valid.error());
+        std::vector<MemoryEmbeddingSample> out;
+        for (const auto& [key, record] : records) {
+            if (key.scope.tenant != query.tenant) continue;
+            if (query.world && key.scope.world != *query.world) continue;
+            MemoryRecordView view = view_of(key, record);
+            if (view.effective_state != MemoryEffectiveState::active) continue;
+            if (retention_state(key.scope, key.memory) != MemoryRetentionState::retained) {
+                continue;
+            }
+            const EmbKey ek{key.scope, key.memory, record.latest_revision, view.overlay.revision,
+                            query.profile.model_id, query.profile.model_version};
+            if (embeddings.contains(ek)) continue;
+            out.push_back(MemoryEmbeddingSample{key.scope, key.memory, record.latest_revision,
+                                               view.overlay.revision,
+                                               view.effective_content});
+            if (out.size() == query.limit) break;
+        }
+        return out;
+    }
+
+    Result<MemoryEmbeddingRecordResult> record_embeddings(
+        const std::vector<MemoryEmbeddingRecord>& records_in) {
+        if (records_in.size() > 64) {
+            return unexpected(err("memory.invalid_limit", "embedding record batch must be <=64"));
+        }
+        for (const auto& rec : records_in) {
+            auto valid = validate_memory_embedding_record(rec);
+            if (!valid) return unexpected(valid.error());
+        }
+        MemoryEmbeddingRecordResult result;
+        for (const auto& rec : records_in) {
+            if (forgotten(rec.scope, rec.memory)) {
+                ++result.deduplicated;
+                continue;
+            }
+            // Apply float32 rounding identically to PostgreSQL storage for exact parity.
+            auto packed = pack_embedding_f32_le(rec.values, rec.profile.dimensions);
+            if (!packed) return unexpected(packed.error());
+            auto rounded = unpack_embedding_f32_le(*packed);
+            if (!rounded) return unexpected(rounded.error());
+            const EmbKey key{rec.scope, rec.memory, rec.candidate_revision,
+                             rec.overlay_revision, rec.profile.model_id,
+                             rec.profile.model_version};
+            auto [it, inserted] = embeddings.emplace(key, std::move(*rounded));
+            (void)it;
+            if (inserted) ++result.inserted;
+            else ++result.deduplicated;
+        }
+        return result;
+    }
+
+    Result<Evaluation> evaluate_vector(const MemoryRecallRequest& request,
+                                       const MemoryEmbeddingProfile& profile,
+                                       const std::vector<double>& query_vec,
+                                       const std::vector<std::string>& terms,
+                                       std::vector<lineage::Segment> segments,
+                                       std::optional<MemoryShareGrant> cross_grant) {
+        Evaluation eval;
+        eval.query_terms = terms;
+        eval.segments = std::move(segments);
+        auto& stats = eval.recall.stats;
+        stats.query_terms = static_cast<std::uint32_t>(terms.size());
+        stats.visible_scopes = static_cast<std::uint32_t>(eval.segments.size());
+        std::set<std::string> qset(terms.begin(), terms.end());
+
+        std::vector<MemoryRecordView> lex_views;
+        std::vector<std::pair<MemoryRecordView, std::vector<double>>> vec_pairs;
+        std::uint64_t total_active = 0;
+        std::uint64_t embedded_active = 0;
+        bool lane_truncated = false;
+
+        for (const auto& seg : eval.segments) {
+            MemoryScope scope = request.scope;
+            scope.session = seg.session;
+            const auto meta = metas.find(scope);
+            if (meta != metas.end()) stats.watermark = std::max(stats.watermark, meta->second.watermark);
+            const auto it_idx = indexes.find(scope);
+            if (it_idx == indexes.end()) continue;
+            const ScopeIndex& index = it_idx->second;
+            std::vector<MemoryRecordView> seg_lex;
+            std::vector<std::pair<MemoryRecordView, std::vector<double>>> seg_vec;
+            for (const auto& [mid, doc] : index.docs) {
+                const auto& v = doc.view;
+                const auto ret = retention_state(scope, mid);
+                const bool active_now = v.effective_state == MemoryEffectiveState::active &&
+                                        ret == MemoryRetentionState::retained;
+                const std::uint64_t seq = v.revision.source_seq;
+                const bool in_seg = seq >= seg.from_seq && seq <= seg.to_seq;
+                if (active_now && in_seg) {
+                    ++total_active;
+                    const EmbKey ek{scope, mid, v.candidate_revision, v.overlay.revision,
+                                    profile.model_id, profile.model_version};
+                    if (embeddings.contains(ek)) ++embedded_active;
+                }
+                if (!active_now || !in_seg) continue;
+                if (request.kind && v.revision.kind != *request.kind) continue;
+                if (request.valid_at_ms) {
+                    const std::int64_t t = *request.valid_at_ms;
+                    if (v.revision.valid_from_ms > t ||
+                        (v.revision.valid_to_ms && t >= *v.revision.valid_to_ms)) continue;
+                }
+                if (request.as_of_ms && v.revision.observed_at_ms > *request.as_of_ms) continue;
+                if (structure_filter_present(request) &&
+                    (!v.revision.structure ||
+                     !structure_matches(*v.revision.structure, request))) continue;
+                if (cross_grant &&
+                    !memory_share_covers_scope(*cross_grant, v.scope,
+                                               memory_share_perm_recall, clock())) continue;
+
+                if (request.mode != MemoryRecallMode::vector) {
+                    bool term_hit = qset.empty();
+                    if (!qset.empty()) {
+                        for (const auto& tf : doc.terms) {
+                            if (qset.contains(tf.term)) {
+                                term_hit = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (term_hit) seg_lex.push_back(v);
+                }
+                const EmbKey ek{scope, mid, v.candidate_revision, v.overlay.revision,
+                                profile.model_id, profile.model_version};
+                const auto eit = embeddings.find(ek);
+                if (eit != embeddings.end()) seg_vec.emplace_back(v, eit->second);
+            }
+            auto cmp_lex = [](const MemoryRecordView& a, const MemoryRecordView& b) {
+                if (a.revision.observed_at_ms != b.revision.observed_at_ms) {
+                    return a.revision.observed_at_ms > b.revision.observed_at_ms;
+                }
+                return a.memory < b.memory;
+            };
+            std::sort(seg_lex.begin(), seg_lex.end(), cmp_lex);
+            if (seg_lex.size() > request.candidate_limit) {
+                seg_lex.resize(request.candidate_limit);
+                lane_truncated = true;
+            }
+            for (auto& v : seg_lex) lex_views.push_back(std::move(v));
+
+            std::sort(seg_vec.begin(), seg_vec.end(),
+                      [](const auto& a, const auto& b) {
+                          if (a.first.revision.observed_at_ms != b.first.revision.observed_at_ms) {
+                              return a.first.revision.observed_at_ms > b.first.revision.observed_at_ms;
+                          }
+                          return a.first.memory < b.first.memory;
+                      });
+            if (seg_vec.size() > request.vector_candidate_limit) {
+                seg_vec.resize(request.vector_candidate_limit);
+                lane_truncated = true;
+            }
+            for (auto& p : seg_vec) vec_pairs.push_back(std::move(p));
+        }
+
+        std::sort(lex_views.begin(), lex_views.end(),
+                  [](const MemoryRecordView& a, const MemoryRecordView& b) {
+                      if (a.revision.observed_at_ms != b.revision.observed_at_ms) {
+                          return a.revision.observed_at_ms > b.revision.observed_at_ms;
+                      }
+                      if (a.memory != b.memory) return a.memory < b.memory;
+                      return a.scope.session < b.scope.session;
+                  });
+        if (lex_views.size() > request.candidate_limit) {
+            lex_views.resize(request.candidate_limit);
+            lane_truncated = true;
+        }
+        std::sort(vec_pairs.begin(), vec_pairs.end(),
+                  [](const auto& a, const auto& b) {
+                      if (a.first.revision.observed_at_ms != b.first.revision.observed_at_ms) {
+                          return a.first.revision.observed_at_ms > b.first.revision.observed_at_ms;
+                      }
+                      if (a.first.memory != b.first.memory) return a.first.memory < b.first.memory;
+                      return a.first.scope.session < b.first.scope.session;
+                  });
+        if (vec_pairs.size() > request.vector_candidate_limit) {
+            vec_pairs.resize(request.vector_candidate_limit);
+            lane_truncated = true;
+        }
+
+        stats.vector_uncovered_docs = total_active - embedded_active;
+        stats.vector_coverage_q16 =
+            total_active == 0
+                ? 65536u
+                : static_cast<std::uint32_t>(
+                      (embedded_active * 65536ull + total_active / 2) / total_active);
+        if (request.vector_consistency == MemoryVectorConsistency::strict &&
+            stats.vector_uncovered_docs > 0) {
+            return unexpected(err("memory.vector_index_stale",
+                                  "vector embeddings incomplete in visible scopes"));
+        }
+
+        auto fused = fuse_memory_vector_lanes(lex_views, vec_pairs, query_vec, request);
+        if (!fused) return unexpected(fused.error());
+        stats.candidates_considered = fused->size();
+        stats.truncated = lane_truncated || fused->size() > request.limit;
+        if (fused->size() > request.limit) fused->resize(request.limit);
+        eval.recall.hits = std::move(*fused);
+        return eval;
+    }
+
     Result<Evaluation> evaluate(const MemoryRecallRequest& request) {
         auto valid = validate_memory_recall_request(request);
         if (!valid) return unexpected(valid.error());
@@ -924,6 +1144,13 @@ struct InMemoryScopedMemoryStore::Impl {
             }
             segments = std::move(narrowed);
         }
+        if (request.mode != MemoryRecallMode::lexical) {
+            auto resolved_vec = resolve_recall_query_vector(request, embedding_provider);
+            if (!resolved_vec) return unexpected(resolved_vec.error());
+            return evaluate_vector(request, resolved_vec->first, resolved_vec->second, *terms,
+                                   std::move(segments), cross_grant);
+        }
+
         Evaluation eval;
         eval.query_terms = *terms;
         eval.segments = std::move(segments);
@@ -1264,6 +1491,21 @@ Result<MemoryShareGrant> InMemoryScopedMemoryStore::get_share(
 Result<MemorySharePage> InMemoryScopedMemoryStore::list_shares(
     const MemoryShareListRequest& request) {
     return impl_->list_shares(request);
+}
+
+Result<std::vector<MemoryEmbeddingSample>> InMemoryScopedMemoryStore::list_pending_embeddings(
+    const MemoryEmbeddingPendingQuery& query) {
+    return impl_->list_pending_embeddings(query);
+}
+
+Result<MemoryEmbeddingRecordResult> InMemoryScopedMemoryStore::record_embeddings(
+    const std::vector<MemoryEmbeddingRecord>& records) {
+    return impl_->record_embeddings(records);
+}
+
+void InMemoryScopedMemoryStore::set_embedding_provider(
+    std::shared_ptr<const MemoryEmbeddingProvider> provider) {
+    impl_->set_embedding_provider(std::move(provider));
 }
 
 } // namespace oly::memory

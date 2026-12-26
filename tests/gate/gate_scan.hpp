@@ -128,6 +128,13 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/app/src/director_memory_reconcile_worker.cpp", "std::condition_variable", "周期唤醒与停机等待"},
         {"src/app/src/director_memory_reconcile_worker.cpp", "std::lock_guard", "对账/生命周期短临界区"},
         {"src/app/src/director_memory_reconcile_worker.cpp", "std::unique_lock", "停机与周期等待"},
+        // Dense memory embedding derivation lane: fixed thread, serialized bounded
+        // batches, out-of-transaction model inference, separate short stats lock.
+        {"src/app/src/memory_embedding_worker.cpp", "std::thread", "固定记忆向量编码后台专线"},
+        {"src/app/src/memory_embedding_worker.cpp", "std::mutex", "单轮编码批次与生命周期/统计短锁"},
+        {"src/app/src/memory_embedding_worker.cpp", "std::condition_variable", "周期唤醒与停机等待"},
+        {"src/app/src/memory_embedding_worker.cpp", "std::lock_guard", "编码批次与统计/生命周期短临界区"},
+        {"src/app/src/memory_embedding_worker.cpp", "std::unique_lock", "停机与周期条件变量等待"},
         // F5++++++ autonomy executor lane: fixed thread, serialized bounded sweeps and
         // a separate short stats lock so readiness probes never wait on SQL/HTTP calls.
         {"src/app/src/autonomy_worker.cpp", "std::thread", "固定自治执行器扫描专线"},

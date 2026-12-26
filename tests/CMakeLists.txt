@@ -264,6 +264,11 @@ endif()
 if(TARGET Oly::director_memory_reconcile_worker AND TARGET Oly::director_pg AND TARGET Oly::timeline_pg AND TARGET Oly::memory_pg AND TARGET Oly::cell_svc)
     target_sources(oly_tests PRIVATE unit/test_director_memory_reconcile_worker.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::director_memory_reconcile_worker Oly::director_pg Oly::timeline_pg Oly::memory_pg)
+
+if(TARGET Oly::memory_embedding_worker AND TARGET Oly::memory_pg)
+    target_sources(oly_tests PRIVATE unit/test_memory_embedding_worker.cpp)
+    target_link_libraries(oly_tests PRIVATE Oly::memory_embedding_worker Oly::memory_pg)
+endif()
 endif()
 
 if(TARGET Oly::timeline_pg)
