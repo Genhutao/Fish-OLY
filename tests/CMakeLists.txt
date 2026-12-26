@@ -261,6 +261,11 @@ if(TARGET Oly::entitlement_reconcile_worker AND TARGET Oly::entitlement_pg AND T
     target_link_libraries(oly_tests PRIVATE Oly::entitlement_reconcile_worker Oly::entitlement_pg Oly::budget_pg)
 endif()
 
+if(TARGET Oly::director_memory_reconcile_worker AND TARGET Oly::director_pg AND TARGET Oly::timeline_pg AND TARGET Oly::memory_pg AND TARGET Oly::cell_svc)
+    target_sources(oly_tests PRIVATE unit/test_director_memory_reconcile_worker.cpp)
+    target_link_libraries(oly_tests PRIVATE Oly::director_memory_reconcile_worker Oly::director_pg Oly::timeline_pg Oly::memory_pg)
+endif()
+
 if(TARGET Oly::timeline_pg)
     target_sources(oly_tests PRIVATE unit/test_timeline_pg.cpp)
     target_link_libraries(oly_tests PRIVATE Oly::timeline_pg)

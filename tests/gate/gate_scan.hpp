@@ -120,6 +120,14 @@ inline const std::vector<WhitelistEntry>& whitelist() {
         {"src/app/src/entitlement_reconcile_worker.cpp", "std::condition_variable", "周期唤醒与停机等待"},
         {"src/app/src/entitlement_reconcile_worker.cpp", "std::lock_guard", "对账/生命周期短临界区"},
         {"src/app/src/entitlement_reconcile_worker.cpp", "std::unique_lock", "停机与周期等待"},
+        // F5++++ director injection -> memory translation reconciliation lane: fixed
+        // thread, bounded batch and joined lifecycle; SQL/permission checks stay inside
+        // CellService without holding this process lock.
+        {"src/app/src/director_memory_reconcile_worker.cpp", "std::thread", "固定导演注入转记忆后台对账专线"},
+        {"src/app/src/director_memory_reconcile_worker.cpp", "std::mutex", "单次对账与生命周期短串行化"},
+        {"src/app/src/director_memory_reconcile_worker.cpp", "std::condition_variable", "周期唤醒与停机等待"},
+        {"src/app/src/director_memory_reconcile_worker.cpp", "std::lock_guard", "对账/生命周期短临界区"},
+        {"src/app/src/director_memory_reconcile_worker.cpp", "std::unique_lock", "停机与周期等待"},
         // F5++++++ autonomy executor lane: fixed thread, serialized bounded sweeps and
         // a separate short stats lock so readiness probes never wait on SQL/HTTP calls.
         {"src/app/src/autonomy_worker.cpp", "std::thread", "固定自治执行器扫描专线"},

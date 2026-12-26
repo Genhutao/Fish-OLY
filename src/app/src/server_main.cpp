@@ -17,6 +17,9 @@
 #if defined(OLY_HAS_ENTITLEMENT_WORKER)
 #include <oly/app/entitlement_reconcile_worker.hpp>
 #endif
+#if defined(OLY_HAS_DIRECTOR_MEMORY_WORKER)
+#include <oly/app/director_memory_reconcile_worker.hpp>
+#endif
 #if defined(OLY_HAS_AUTONOMY_WORKER)
 #include <oly/app/autonomy_worker.hpp>
 #endif
@@ -123,6 +126,9 @@ const char* configured_cell_dsn() {
              "OLY_ENTITLEMENT_RECONCILE_ACTOR", "OLY_ENTITLEMENT_RECONCILE_LIMIT",
              "OLY_ENTITLEMENT_RECONCILE_INTERVAL_MS",
              "OLY_ENTITLEMENT_RECONCILE_RETRY_BLOCKED",
+             "OLY_DIRECTOR_MEMORY_RECONCILE_ACTOR", "OLY_DIRECTOR_MEMORY_RECONCILE_LIMIT",
+             "OLY_DIRECTOR_MEMORY_RECONCILE_INTERVAL_MS",
+             "OLY_DIRECTOR_MEMORY_RECONCILE_RETRY_BLOCKED",
              "OLY_AUTONOMY_ACTOR", "OLY_AUTONOMY_WORLD", "OLY_AUTONOMY_INTERVAL_MS",
              "OLY_AUTONOMY_TICKS", "OLY_AUTONOMY_SESSIONS", "OLY_AUTONOMY_PENDING_LIMIT",
              "OLY_AUTONOMY_MAX_OUTPUT_BYTES", "OLY_AUTONOMY_MAX_STEP_ATTEMPTS",
@@ -1168,6 +1174,94 @@ int run_server(const int argc, char** argv) {
     }
 #endif
 
+    // Optional director injection -> memory translation reconciliation worker. It
+    // periodically runs a bounded apply of pending injection translations into scoped
+    // F3 episode memories; without an explicit actor it stays off rather than guessing
+    // authority.
+    std::size_t director_memory_worker_threads = 0;
+#if defined(OLY_HAS_DIRECTOR_MEMORY_WORKER)
+    std::optional<obs::Histogram> director_memory_tick_histogram_storage;
+    std::shared_ptr<std::atomic<obs::Histogram*>> director_memory_tick_histogram_target;
+    std::unique_ptr<app::DirectorMemoryReconcileWorker> director_memory_reconcile_worker;
+    if (cell_service != nullptr) {
+        const char* actor_text = std::getenv("OLY_DIRECTOR_MEMORY_RECONCILE_ACTOR");
+        const bool any_worker_env =
+            actor_text != nullptr ||
+            std::getenv("OLY_DIRECTOR_MEMORY_RECONCILE_LIMIT") != nullptr ||
+            std::getenv("OLY_DIRECTOR_MEMORY_RECONCILE_INTERVAL_MS") != nullptr ||
+            std::getenv("OLY_DIRECTOR_MEMORY_RECONCILE_RETRY_BLOCKED") != nullptr;
+        if (any_worker_env) {
+            if (std::getenv("OLY_DIRECTOR_DSN") == nullptr ||
+                std::getenv("OLY_MEMORY_DSN") == nullptr) {
+                app::startup::reject("OLY_DIRECTOR_MEMORY_RECONCILE_ACTOR",
+                                     "requires OLY_DIRECTOR_DSN and OLY_MEMORY_DSN");
+            }
+            if (actor_text == nullptr || *actor_text == '\0') {
+                app::startup::reject("OLY_DIRECTOR_MEMORY_RECONCILE_ACTOR", "is required");
+            }
+            const auto actor = PrincipalId::from_string(actor_text);
+            if (!actor || actor->is_nil()) {
+                app::startup::reject("OLY_DIRECTOR_MEMORY_RECONCILE_ACTOR",
+                                     "must be a non-nil ULID");
+            }
+            const auto tenant = cell::TenantId::from_string(cfg.cell.tenant);
+            if (!tenant || tenant->is_nil()) {
+                app::startup::reject("OLY_CELL_TENANT", "must be a non-nil ULID");
+            }
+            app::DirectorMemoryReconcileWorkerOptions worker_options;
+            worker_options.tenant = *tenant;
+            worker_options.actor = *actor;
+            worker_options.batch_limit = static_cast<std::uint32_t>(size_from_env(
+                "OLY_DIRECTOR_MEMORY_RECONCILE_LIMIT",
+                app::default_director_memory_reconcile_batch, 1,
+                director::max_director_memory_translation_batch));
+            worker_options.interval = std::chrono::milliseconds{size_from_env(
+                "OLY_DIRECTOR_MEMORY_RECONCILE_INTERVAL_MS", 1000, 1, 3600000)};
+            worker_options.retry_blocked = app::startup::bool_or_default(
+                "OLY_DIRECTOR_MEMORY_RECONCILE_RETRY_BLOCKED",
+                std::getenv("OLY_DIRECTOR_MEMORY_RECONCILE_RETRY_BLOCKED"), false);
+            director_memory_tick_histogram_target =
+                std::make_shared<std::atomic<obs::Histogram*>>(nullptr);
+            worker_options.on_tick = [target = director_memory_tick_histogram_target](
+                                         std::chrono::microseconds elapsed) {
+                auto* histogram = target->load(std::memory_order_acquire);
+                if (histogram == nullptr) return;
+                const auto micros = elapsed.count();
+                histogram->observe_micros(micros > 0
+                                              ? static_cast<std::uint64_t>(micros)
+                                              : std::uint64_t{0});
+            };
+            const auto worker_limit = worker_options.batch_limit;
+            const auto worker_interval_ms = worker_options.interval.count();
+            const bool worker_retry_blocked = worker_options.retry_blocked;
+            auto worker = std::make_unique<app::DirectorMemoryReconcileWorker>(
+                cell_service, std::move(worker_options));
+            auto started = worker->start();
+            if (!started) {
+                app::startup::reject("OLY_DIRECTOR_MEMORY_RECONCILE_ACTOR",
+                                     started.error().code);
+            }
+            director_memory_reconcile_worker = std::move(worker);
+            director_memory_worker_threads =
+                director_memory_reconcile_worker ? 1 : 0;
+            OLY_LOG_INFO(app,
+                         "director memory reconcile worker enabled limit={} "
+                         "interval_ms={} retry_blocked={}",
+                         worker_limit, worker_interval_ms,
+                         worker_retry_blocked ? 1 : 0);
+        }
+    }
+#else
+    if (std::getenv("OLY_DIRECTOR_MEMORY_RECONCILE_ACTOR") != nullptr ||
+        std::getenv("OLY_DIRECTOR_MEMORY_RECONCILE_LIMIT") != nullptr ||
+        std::getenv("OLY_DIRECTOR_MEMORY_RECONCILE_INTERVAL_MS") != nullptr ||
+        std::getenv("OLY_DIRECTOR_MEMORY_RECONCILE_RETRY_BLOCKED") != nullptr) {
+        app::startup::reject(
+            "OLY_DIRECTOR_MEMORY_RECONCILE_ACTOR",
+            "is set but this build has no director memory reconcile worker");
+    }
+#endif
+
     // Optional autonomy executor worker (F5++++++). It closes the loop from the
     // persisted director turn ledger through durable pure-text model tasks back into the
     // session timeline and cursor. Without an explicit actor and world it stays off
@@ -1323,6 +1417,20 @@ int run_server(const int argc, char** argv) {
             }});
     }
 #endif
+#if defined(OLY_HAS_DIRECTOR_MEMORY_WORKER)
+    if (director_memory_reconcile_worker) {
+        auto* raw = director_memory_reconcile_worker.get();
+        cfg.readiness_probes.push_back(api::ReadinessProbe{
+            "director_memory_reconcile_worker", [raw]() -> api::ReadinessProbeResult {
+                if (!raw->running()) return {false, "director.memory_worker_stopped"};
+                const auto diagnostics = raw->diagnostics();
+                if (diagnostics.degraded()) {
+                    return {false, "director.memory_reconcile_failed"};
+                }
+                return {};
+            }});
+    }
+#endif
 #if defined(OLY_HAS_AUTONOMY_WORKER)
     if (autonomy_worker) {
         auto* raw = autonomy_worker.get();
@@ -1458,6 +1566,65 @@ int run_server(const int argc, char** argv) {
         } else {
             OLY_LOG_WARN(app, "metric registration failed name={} code={}",
                          "oly_entitlement_reconcile_worker_tick_duration_seconds",
+                         registered.error().code);
+        }
+    }
+#endif
+#if defined(OLY_HAS_DIRECTOR_MEMORY_WORKER)
+    if (director_memory_reconcile_worker) {
+        auto* raw = director_memory_reconcile_worker.get();
+        const auto add = [&](const char* name, const char* help,
+                             std::function<std::uint64_t()> observe) {
+            if (auto r = s.metrics().add_observed_counter(name, help, observe); !r) {
+                OLY_LOG_WARN(app, "metric registration failed name={} code={}", name,
+                             r.error().code);
+            }
+        };
+        const auto add_gauge = [&](const char* name, const char* help,
+                                   std::function<std::uint64_t()> observe) {
+            if (auto r = s.metrics().add_observed_gauge(name, help, observe); !r) {
+                OLY_LOG_WARN(app, "metric registration failed name={} code={}", name,
+                             r.error().code);
+            }
+        };
+        add("oly_director_memory_reconcile_worker_ticks_total",
+            "Director memory reconcile batches attempted",
+            [raw] { return raw->diagnostics().ticks; });
+        add("oly_director_memory_reconcile_worker_items_total",
+            "Director memory translations processed",
+            [raw] { return raw->diagnostics().items; });
+        add("oly_director_memory_reconcile_worker_applied_total",
+            "Director memory translations applied",
+            [raw] { return raw->diagnostics().applied; });
+        add("oly_director_memory_reconcile_worker_blocked_total",
+            "Director memory translations blocked",
+            [raw] { return raw->diagnostics().blocked; });
+        add("oly_director_memory_reconcile_worker_unknown_total",
+            "Director memory translations with unknown commit",
+            [raw] { return raw->diagnostics().unknown; });
+        add("oly_director_memory_reconcile_worker_failed_total",
+            "Director memory reconcile failures",
+            [raw] { return raw->diagnostics().failed; });
+        add("oly_director_memory_reconcile_worker_truncated_ticks_total",
+            "Director memory reconcile batches that hit the batch limit",
+            [raw] { return raw->diagnostics().truncated_ticks; });
+        add_gauge("oly_director_memory_reconcile_worker_degraded",
+                  "1 when the last director memory reconcile batch failed",
+                  [raw] { return raw->diagnostics().degraded() ? 1u : 0u; });
+        if (auto registered = s.metrics().add_histogram(
+                "oly_director_memory_reconcile_worker_tick_duration_seconds",
+                "Director memory reconciliation batch duration in seconds",
+                obs::kDefaultLatencyBucketsMicros);
+            registered) {
+            director_memory_tick_histogram_storage.emplace(*registered);
+            if (director_memory_tick_histogram_target) {
+                director_memory_tick_histogram_target->store(
+                    &*director_memory_tick_histogram_storage,
+                    std::memory_order_release);
+            }
+        } else {
+            OLY_LOG_WARN(app, "metric registration failed name={} code={}",
+                         "oly_director_memory_reconcile_worker_tick_duration_seconds",
                          registered.error().code);
         }
     }
@@ -1770,7 +1937,8 @@ int run_server(const int argc, char** argv) {
                                                        budget_worker_threads,
                                                        entitlement_worker_threads,
                                                        autonomy_worker_threads,
-                                                       oidc_io_threads);
+                                                       oidc_io_threads,
+                                                       director_memory_worker_threads);
         const auto bad = budget.check(1, cfg.api_io_threads, cfg.session_loops, 1, 1, 1,
                                      gdeps.loop_count, llm_io_threads, compute_threads, 1,
                                      cfg.snapshot_period_ms != 0 ? 1 : 0, archive_threads,
@@ -1781,7 +1949,8 @@ int run_server(const int argc, char** argv) {
                                      budget_worker_threads,
                                      entitlement_worker_threads,
                                      autonomy_worker_threads,
-                                     oidc_io_threads);
+                                     oidc_io_threads,
+                                     director_memory_worker_threads);
         for (const auto& r : budget.rows) {
             OLY_LOG_INFO(app, "budget thread={} n={} note={}", r.name, r.n, r.note);
         }
@@ -1848,6 +2017,9 @@ int run_server(const int argc, char** argv) {
 #endif
 #if defined(OLY_HAS_ENTITLEMENT_WORKER)
     if (entitlement_reconcile_worker) entitlement_reconcile_worker->stop();
+#endif
+#if defined(OLY_HAS_DIRECTOR_MEMORY_WORKER)
+    if (director_memory_reconcile_worker) director_memory_reconcile_worker->stop();
 #endif
 #if defined(OLY_HAS_AUTONOMY_WORKER)
     if (autonomy_worker) autonomy_worker->stop();
