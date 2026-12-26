@@ -28,6 +28,7 @@ inline constexpr std::uint32_t max_director_autonomy_ticks_per_beat = 16;
 inline constexpr std::uint32_t max_director_autonomy_turns = 16;
 inline constexpr std::uint32_t max_director_autonomy_attempts = 8;
 inline constexpr std::size_t max_director_autonomy_prior_outputs = 4;
+inline constexpr std::size_t max_director_autonomy_memories = 8;
 inline constexpr std::size_t max_director_autonomy_prompt_bytes = 64 * 1024;
 inline constexpr std::size_t max_director_autonomy_error_chars = 64;
 
@@ -100,23 +101,29 @@ CommandId director_autonomy_advance_command(const DirectorScope& scope, SessionI
 
 struct AutonomyPrompt {
     std::string text;
+    std::uint32_t memories_included{};
     std::uint32_t prior_outputs_included{};
     std::uint32_t injections_included{};
+    bool memories_truncated{};
     bool prior_outputs_truncated{};
     bool injections_truncated{};
 };
 
 // Deterministic step prompt: a fixed instruction line, then up to
-// `max_director_autonomy_prior_outputs` most recent prior model outputs (in chronological
-// order, taken from `prior_outputs`), then every pending injection in ascending seq order
-// whose seq is strictly above `after_injection_seq` and at or below `through_injection_seq`.
-// An item that would push the text past `max_director_autonomy_prompt_bytes` is skipped
-// together with the rest of its section (prior-output overflow sets prior_outputs_truncated
-// and stops prior outputs only; injection overflow sets injections_truncated); bodies are
-// never cut and UTF-8 stays valid. Out-of-order or oversized input is rejected.
+// `max_director_autonomy_memories` recalled memory contents (best-scored first, as
+// `[memory] <content>` blocks), then up to `max_director_autonomy_prior_outputs` most
+// recent prior model outputs (in chronological order, taken from `prior_outputs`), then
+// every pending injection in ascending seq order whose seq is strictly above
+// `after_injection_seq` and at or below `through_injection_seq`. An item that would push
+// the text past `max_director_autonomy_prompt_bytes` is skipped together with the rest
+// of its section (memory overflow sets memories_truncated and stops memories only;
+// prior-output overflow sets prior_outputs_truncated and stops prior outputs only;
+// injection overflow sets injections_truncated); bodies are never cut and UTF-8 stays
+// valid. Out-of-order, empty or oversized input is rejected.
 Result<AutonomyPrompt> build_director_autonomy_prompt(
     std::span<const DirectorInjection> pending_injections,
     std::uint64_t after_injection_seq, std::uint64_t through_injection_seq,
-    std::span<const std::string_view> prior_outputs = {});
+    std::span<const std::string_view> prior_outputs = {},
+    std::span<const std::string_view> recalled_memories = {});
 
 } // namespace oly::director

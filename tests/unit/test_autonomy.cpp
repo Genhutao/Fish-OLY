@@ -271,3 +271,77 @@ TEST_CASE("Autonomy prompt truncates at item boundaries without cutting UTF-8",
     }
     CHECK(prompt->text.compare(last_block, suffix.size(), suffix) == 0);
 }
+
+TEST_CASE("Autonomy prompt carries recalled memories in bounded [memory] blocks",
+          "[director][autonomy]") {
+    std::vector<DirectorInjection> pending{injection(1, "gate-is-open")};
+    const std::string m1 = "The guard mentioned gate-is-open before dusk.";
+    const std::string m2 = "A lantern was left on the east tower.";
+    const std::string o1 = "previous reply";
+    const std::vector<std::string_view> memories{m1, m2};
+    const std::vector<std::string_view> outputs{o1};
+    auto prompt = build_director_autonomy_prompt(pending, 0, 1, outputs, memories);
+    REQUIRE(prompt);
+    CHECK(prompt->memories_included == 2);
+    CHECK_FALSE(prompt->memories_truncated);
+    CHECK(prompt->prior_outputs_included == 1);
+    CHECK(prompt->injections_included == 1);
+    const auto m1_pos = prompt->text.find("[memory] The guard mentioned gate-is-open");
+    const auto m2_pos = prompt->text.find("[memory] A lantern was left");
+    const auto out_pos = prompt->text.find("[previous-output] previous reply");
+    const auto inj_pos = prompt->text.find("[narration] gate-is-open");
+    REQUIRE(m1_pos != std::string::npos);
+    REQUIRE(m2_pos != std::string::npos);
+    REQUIRE(out_pos != std::string::npos);
+    REQUIRE(inj_pos != std::string::npos);
+    CHECK(m1_pos < m2_pos);
+    CHECK(m2_pos < out_pos);
+    CHECK(out_pos < inj_pos);
+
+    // No memories keeps the prompt byte-for-byte compatible with the earlier form.
+    auto plain = build_director_autonomy_prompt(pending, 0, 1, outputs);
+    REQUIRE(plain);
+    CHECK(plain->memories_included == 0);
+    CHECK_FALSE(plain->memories_truncated);
+    CHECK(plain->text ==
+          "Continue this session as an autonomous agent. Respond with your next turn."
+          "\n[previous-output] previous reply\n[narration] gate-is-open");
+
+    // Empty or oversized recalled bodies are rejected instead of producing an empty block.
+    const std::string empty;
+    const std::vector<std::string_view> with_empty{empty};
+    CHECK_FALSE(build_director_autonomy_prompt({}, 0, 0, {}, with_empty));
+    const std::string huge(max_director_autonomy_prompt_bytes + 1, 'm');
+    const std::vector<std::string_view> with_huge{huge};
+    CHECK_FALSE(build_director_autonomy_prompt({}, 0, 0, {}, with_huge));
+
+    // More memories than the bounded count are truncated (earlier/best hits kept).
+    std::vector<std::string> many_storage;
+    std::vector<std::string_view> many_views;
+    for (std::size_t i = 0; i < max_director_autonomy_memories + 2; ++i) {
+        many_storage.push_back("memory-" + std::to_string(i));
+    }
+    for (const auto& item : many_storage) many_views.push_back(item);
+    auto capped = build_director_autonomy_prompt({}, 0, 0, {}, many_views);
+    REQUIRE(capped);
+    CHECK(capped->memories_included == max_director_autonomy_memories);
+    CHECK(capped->memories_truncated);
+    CHECK(capped->text.find("memory-0") != std::string::npos);
+    CHECK(capped->text.find("memory-8") == std::string::npos);
+    CHECK(capped->text.find("memory-9") == std::string::npos);
+
+    // Byte budget: 18 KiB UTF-8 memories fit three whole blocks, the fourth is not cut.
+    std::string block_body;
+    block_body.reserve(18 * 1024);
+    while (block_body.size() + 3 <= 18 * 1024) block_body += "星";
+    std::vector<std::string_view> big{block_body, block_body, block_body, block_body};
+    auto bounded = build_director_autonomy_prompt({}, 0, 0, {}, big);
+    REQUIRE(bounded);
+    CHECK(bounded->text.size() <= max_director_autonomy_prompt_bytes);
+    CHECK(bounded->memories_included == 3);
+    CHECK(bounded->memories_truncated);
+    const std::string expected_block = std::string("\n[memory] ") + block_body;
+    CHECK(bounded->text.size() >= expected_block.size());
+    CHECK(bounded->text.compare(bounded->text.size() - expected_block.size(),
+                                expected_block.size(), expected_block) == 0);
+}

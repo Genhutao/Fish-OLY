@@ -4,6 +4,7 @@
 #include "oly/cell_svc/text_task.hpp"
 #include "oly/core/ulid.hpp"
 #include "oly/log/log.hpp"
+#include "oly/memory/scoped_memory.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -152,6 +153,9 @@ Result<void> validate_autonomy_worker_options(const AutonomyWorkerOptions& optio
         options.max_step_attempts > d::max_director_autonomy_attempts) {
         return unexpected(invalid_option("max_step_attempts", "must be 1..8"));
     }
+    if (options.memory_recall_limit > d::max_director_autonomy_memories) {
+        return unexpected(invalid_option("memory_recall_limit", "must be 0..8"));
+    }
     return {};
 }
 
@@ -185,6 +189,7 @@ struct AutonomyWorker::Impl {
             stats.beats_issued += result.beats_issued;
             stats.beats_replayed += result.beats_replayed;
             stats.steps_submitted += result.steps_submitted;
+            stats.steps_with_memory += result.steps_with_memory;
             stats.steps_waiting += result.steps_waiting;
             stats.steps_committed += result.steps_committed;
             stats.steps_retried += result.steps_retried;
@@ -193,6 +198,7 @@ struct AutonomyWorker::Impl {
             stats.skipped += result.skipped;
             stats.unknown += result.unknown;
             stats.failed += result.failed;
+            stats.recall_failures += result.recall_failures;
             if (result.scan_failed) ++stats.scan_failures;
             stats.last = result;
         }
@@ -200,6 +206,11 @@ struct AutonomyWorker::Impl {
             OLY_LOG_WARN_RATE(65, 2, app,
                               "autonomy degraded code={} failed={} unknown={} step_failed={}",
                               code, result.failed, result.unknown, result.steps_failed);
+        }
+        if (result.recall_failures > 0) {
+            OLY_LOG_WARN_RATE(67, 2, app,
+                              "autonomy memory recall degraded failures={}",
+                              result.recall_failures);
         }
     }
 
@@ -516,13 +527,18 @@ struct AutonomyWorker::Impl {
             std::vector<std::string_view> output_views;
             output_views.reserve(outputs.size());
             for (const auto& output : outputs) output_views.push_back(output);
+            const auto memories = recall_memory_context(session, run, pending, outputs, result);
+            std::vector<std::string_view> memory_views;
+            memory_views.reserve(memories.size());
+            for (const auto& memory : memories) memory_views.push_back(memory);
             auto prompt = d::build_director_autonomy_prompt(
                 pending.injections.injections, pending.cursor.injection_seq,
-                run.active_turn_injection_watermark, output_views);
+                run.active_turn_injection_watermark, output_views, memory_views);
             if (!prompt) {
                 ++result.failed;
                 return;
             }
+            const bool carries_memory = prompt->memories_included > 0;
             const std::uint32_t output_bytes =
                 std::min(options.max_output_bytes, service->text_task_max_output_bytes());
             cell_svc::SubmitTextTaskRequest request;
@@ -533,7 +549,10 @@ struct AutonomyWorker::Impl {
             request.max_output_bytes = output_bytes;
             auto submitted = service->submit_text_task(request);
             if (auto* accepted = std::get_if<cell_svc::SubmitTaskResult>(&submitted)) {
-                if (!accepted->replayed) ++result.steps_submitted;
+                if (!accepted->replayed) {
+                    ++result.steps_submitted;
+                    if (carries_memory) ++result.steps_with_memory;
+                }
                 return;
             }
             if (auto* rejected = std::get_if<cell::NotCommitted>(&submitted)) {
@@ -596,6 +615,85 @@ struct AutonomyWorker::Impl {
             out.push_back(std::move(decoded->output));
         }
         return out;
+    }
+
+    // Whole-scalar UTF-8 prefix bounded by bytes; callers only pass validated text.
+    static std::string utf8_prefix(std::string_view text, std::size_t max_bytes) {
+        if (text.size() <= max_bytes) return std::string{text};
+        std::size_t used = 0;
+        while (used < text.size()) {
+            const auto lead = static_cast<unsigned char>(text[used]);
+            std::size_t length = 1;
+            if ((lead & 0x80u) == 0) {
+                length = 1;
+            } else if ((lead & 0xE0u) == 0xC0u) {
+                length = 2;
+            } else if ((lead & 0xF0u) == 0xE0u) {
+                length = 3;
+            } else if ((lead & 0xF8u) == 0xF0u) {
+                length = 4;
+            } else {
+                break;
+            }
+            if (used + length > max_bytes || used + length > text.size()) break;
+            used += length;
+        }
+        return std::string{text.substr(0, used)};
+    }
+
+    // Deterministic recall query grounded in the same window the step prompt uses: the
+    // turn's pending injection texts, falling back to the newest prior model output.
+    // Bounded to the F3 query limit on a UTF-8 scalar boundary.
+    static std::string memory_recall_query(const d::DirectorPending& pending,
+                                           const d::DirectorAutonomyRun& run,
+                                           const std::vector<std::string>& outputs) {
+        std::string query;
+        for (const auto& injection : pending.injections.injections) {
+            if (injection.seq <= pending.cursor.injection_seq) continue;
+            if (injection.seq > run.active_turn_injection_watermark) break;
+            if (injection.text.empty()) continue;
+            if (!query.empty()) {
+                if (query.size() + 1 > memory::max_scoped_memory_query) break;
+                query.push_back('\n');
+            }
+            const std::size_t remaining = memory::max_scoped_memory_query - query.size();
+            query += utf8_prefix(injection.text, remaining);
+            if (query.size() >= memory::max_scoped_memory_query) break;
+        }
+        if (!query.empty()) return query;
+        if (!outputs.empty()) {
+            return utf8_prefix(outputs.back(), memory::max_scoped_memory_query);
+        }
+        return {};
+    }
+
+    // Best-effort F3 recall for the exact acting scope: owner and persona are the worker
+    // actor and the session is the exact provenance branch point. `memory.unavailable`
+    // (no memory store configured) silently degrades; any other recall error is counted
+    // as a recall failure and the step still runs without memory blocks.
+    std::vector<std::string> recall_memory_context(const SessionId session,
+                                                   const d::DirectorAutonomyRun& run,
+                                                   const d::DirectorPending& pending,
+                                                   const std::vector<std::string>& outputs,
+                                                   AutonomyTickResult& result) {
+        std::vector<std::string> memories;
+        if (options.memory_recall_limit == 0) return memories;
+        memory::MemoryRecallRequest request;
+        request.scope = memory::MemoryScope{options.tenant, options.world, options.actor,
+                                            options.actor, session};
+        request.query = memory_recall_query(pending, run, outputs);
+        request.reference_time_ms = run.active_turn_created_at_ms;
+        request.limit = options.memory_recall_limit;
+        auto recalled = service->recall_memory(request);
+        if (!recalled) {
+            if (recalled.error().code != "memory.unavailable") ++result.recall_failures;
+            return memories;
+        }
+        memories.reserve(recalled->hits.size());
+        for (const auto& hit : recalled->hits) {
+            if (!hit.content.empty()) memories.push_back(hit.content);
+        }
+        return memories;
     }
 
     bool advance_timeline(const d::DirectorScope& scope, SessionId session,

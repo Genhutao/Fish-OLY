@@ -16,6 +16,8 @@
 #include <oly/cell_svc/text_task_revalidator.hpp>
 #include <oly/director_pg/postgres_director_store.hpp>
 #include <oly/gateway/http_provider.hpp>
+#include <oly/memory/scoped_memory_store.hpp>
+#include <oly/memory_pg/postgres_memory_store.hpp>
 #include <oly/timeline_pg/postgres_timeline_store.hpp>
 
 #include <boost/asio.hpp>
@@ -270,7 +272,9 @@ struct LoopFixture {
     }
 
     std::shared_ptr<cell_svc::CellService> make_service(
-        std::optional<cell::PartitionId> task_partition = std::nullopt) {
+        std::optional<cell::PartitionId> task_partition = std::nullopt,
+        std::shared_ptr<memory::ScopedMemoryStore> memory_store = nullptr,
+        std::shared_ptr<memory::ScopedMemoryStore>* opened_memory = nullptr) {
         cell_svc::CellServiceOptions options;
         options.store.connection_string = pg->dsn;
         options.store.connect_timeout_seconds = 10;
@@ -287,6 +291,16 @@ struct LoopFixture {
         options.receipt_retention_ms = 86400000;
         options.director_store = director_store;
         options.timeline_store = timeline_store;
+        options.memory_store = std::move(memory_store);
+        if (opened_memory != nullptr) {
+            memory_pg::PostgresMemoryStoreOptions mopt;
+            mopt.connection_string = pg->dsn;
+            mopt.pool_size = 2;
+            auto opened = memory_pg::PostgresMemoryStore::open(std::move(mopt));
+            if (!opened) FAIL("memory store open: " << opened.error().code);
+            *opened_memory = std::shared_ptr<memory::ScopedMemoryStore>{std::move(*opened)};
+            options.memory_store = *opened_memory;
+        }
         options.text_task_provider = "http";
         options.text_task_model = "test-model";
         options.text_task_config_version = "cfg-v1";
@@ -295,6 +309,44 @@ struct LoopFixture {
         auto opened = cell_svc::CellService::open(std::move(options));
         if (!opened) FAIL("CellService::open: " << opened.error().code);
         return std::move(*opened);
+    }
+
+    void seed_memory(std::shared_ptr<cell_svc::CellService> service, SessionId session,
+                     std::string content) {
+        cell_svc::PutMemoryRevisionRequest put;
+        put.scope = memory::MemoryScope{tenant, world, actor, actor, session};
+        put.memory = pg->next_id<MemoryId>();
+        put.expected_revision = 0;
+        put.input.kind = memory::MemoryKind::episode;
+        put.input.content = std::move(content);
+        put.input.valid_from_ms = pg->now - 60000;
+        put.input.observed_at_ms = pg->now - 60000;
+        put.input.source_seq = 1;
+        put.input.confidence = 1.0;
+        put.input.importance = 0.5;
+        put.command = pg->next_id<CommandId>();
+        auto outcome = service->put_memory_revision(put);
+        auto* created = std::get_if<memory::MemoryRevisionResult>(&outcome);
+        if (created == nullptr) FAIL("seed memory failed");
+    }
+
+    void seed_memory_in_scope(std::shared_ptr<cell_svc::CellService> service,
+                              memory::MemoryScope scope, std::string content) {
+        cell_svc::PutMemoryRevisionRequest put;
+        put.scope = scope;
+        put.memory = pg->next_id<MemoryId>();
+        put.expected_revision = 0;
+        put.input.kind = memory::MemoryKind::episode;
+        put.input.content = std::move(content);
+        put.input.valid_from_ms = pg->now - 60000;
+        put.input.observed_at_ms = pg->now - 60000;
+        put.input.source_seq = 1;
+        put.input.confidence = 1.0;
+        put.input.importance = 0.5;
+        put.command = pg->next_id<CommandId>();
+        auto outcome = service->put_memory_revision(put);
+        auto* created = std::get_if<memory::MemoryRevisionResult>(&outcome);
+        if (created == nullptr) FAIL("seed scoped memory failed");
     }
 
     std::unique_ptr<app::TaskStorageWorker> start_task_worker(
@@ -721,6 +773,209 @@ TEST_CASE("Autonomy worker retries cancelled steps, parks without consuming and 
     CHECK(env.committed_of(session) >= 1);
     CHECK_FALSE(env.autonomy_of(service, session).active_turn.has_value());
     CHECK(executor.diagnostics().steps_committed == 1);
+
+    env.stop_task_worker(*task_worker);
+}
+
+namespace {
+
+// Store whose recall always fails after opening: proves a recall error degrades the
+// step prompt (no memory blocks) and is counted instead of blocking the model step.
+class FailingRecallStore final : public memory::ScopedMemoryStore {
+public:
+    Result<memory::MemoryRevisionResult> put_revision(
+        const memory::MemoryPutRevisionRequest&) override {
+        return unused<memory::MemoryRevisionResult>();
+    }
+    Result<memory::MemoryReviewResult> review(
+        const memory::MemoryReviewRequest&) override {
+        return unused<memory::MemoryReviewResult>();
+    }
+    Result<memory::MemoryLegacyBindingResult> bind_legacy(
+        const memory::MemoryLegacyBindRequest&) override {
+        return unused<memory::MemoryLegacyBindingResult>();
+    }
+    Result<memory::MemoryRetentionResult> set_retention(
+        const memory::MemorySetRetentionRequest&) override {
+        return unused<memory::MemoryRetentionResult>();
+    }
+    Result<memory::MemoryRetentionPolicyView> get_retention(
+        const memory::MemoryScope&) override {
+        return unused<memory::MemoryRetentionPolicyView>();
+    }
+    Result<memory::MemoryForgetResult> forget(
+        const memory::MemoryForgetRequest&) override {
+        return unused<memory::MemoryForgetResult>();
+    }
+    Result<memory::MemoryForgetView> get_forget(const memory::MemoryScope&,
+                                                MemoryId) override {
+        return unused<memory::MemoryForgetView>();
+    }
+    Result<memory::MemoryLegacyBindingResult> resolve_legacy(
+        const memory::MemoryLegacyResolveRequest&) override {
+        return unused<memory::MemoryLegacyBindingResult>();
+    }
+    Result<memory::MemoryRecordView> get(const memory::MemoryGetRequest&) override {
+        return unused<memory::MemoryRecordView>();
+    }
+    Result<memory::MemoryRecallResult> recall(
+        const memory::MemoryRecallRequest&) override {
+        return unexpected(err("memory.index_stale", "simulated recall projection failure"));
+    }
+    Result<memory::MemoryExplainResult> explain(
+        const memory::MemoryRecallRequest&) override {
+        return unused<memory::MemoryExplainResult>();
+    }
+    Result<memory::MemoryRebuildResult> rebuild_scope(
+        const memory::MemoryScope&) override {
+        return unused<memory::MemoryRebuildResult>();
+    }
+    Result<memory::MemoryIndexStats> index_stats(
+        const memory::MemoryScope&) override {
+        return unused<memory::MemoryIndexStats>();
+    }
+
+private:
+    template <typename T>
+    static Result<T> unused() {
+        return unexpected(err("memory.unavailable", "unused in autonomy recall test"));
+    }
+};
+
+template <typename Id>
+Id option_id(std::uint8_t low) {
+    Ulid::Bytes bytes{};
+    bytes[15] = static_cast<std::byte>(low);
+    return Id::from_bytes(bytes);
+}
+
+} // namespace
+
+TEST_CASE("Autonomy worker options bound the memory recall limit", "[autonomy][worker]") {
+    app::AutonomyWorkerOptions options;
+    options.tenant = option_id<cell::TenantId>(1);
+    options.world = option_id<w::WorldId>(2);
+    options.actor = option_id<PrincipalId>(3);
+    REQUIRE(app::validate_autonomy_worker_options(options));
+    options.memory_recall_limit = 0;
+    REQUIRE(app::validate_autonomy_worker_options(options));
+    options.memory_recall_limit = d::max_director_autonomy_memories;
+    REQUIRE(app::validate_autonomy_worker_options(options));
+    options.memory_recall_limit = d::max_director_autonomy_memories + 1;
+    const auto rejected = app::validate_autonomy_worker_options(options);
+    REQUIRE_FALSE(rejected);
+    CHECK(rejected.error().code == "autonomy.invalid_options");
+}
+
+TEST_CASE("Autonomy step prompt recalls scoped memories and degrades visibly on recall errors",
+          "[integration][cell_pg][autonomy][golden]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; autonomy memory recall integration skipped");
+    LoopFixture env(*pg);
+    auto info = env.seed_backed_session(0);
+    const SessionId session = SessionId::from_bytes(info.stream.stream.bytes());
+    std::shared_ptr<memory::ScopedMemoryStore> memory_store;
+    auto service = env.make_service(info.partition, nullptr, &memory_store);
+    REQUIRE(memory_store != nullptr);
+    env.resume(service, session);
+    env.inject(service, session, "directive-memory-alpha");
+    env.seed_memory(service, session,
+                    "the gate remembers directive-memory-alpha at dusk");
+    // Same words in another session scope must never leak into this prompt.
+    env.seed_memory_in_scope(
+        service,
+        memory::MemoryScope{env.tenant, env.world, env.actor, env.actor,
+                            pg->next_id<SessionId>()},
+        "foreign-branch-secret directive-memory-alpha");
+
+    SequentialModel model;
+    model.start();
+    gateway::HttpLLMProvider::Config cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = std::to_string(model.port());
+    cfg.target = "/v1/chat/completions";
+    cfg.model = "test-model";
+    cfg.timeout = 2000ms;
+    cfg.io_threads = 1;
+    auto provider = gateway::HttpLLMProvider::create(cfg);
+    REQUIRE(provider);
+    auto source = std::make_shared<app::HttpTextCompletionSource>(**provider);
+    auto task_worker = env.start_task_worker(info, source);
+
+    // Phase 1: recall limit 0 disables memory context while keeping the exact same
+    // injection/prior-output prompt path.
+    auto disabled_options = worker_options(env, 1);
+    disabled_options.memory_recall_limit = 0;
+    app::AutonomyWorker disabled(service, disabled_options);
+    bool turn_one = false;
+    for (int sweep = 0; sweep < 400 && !turn_one; ++sweep) {
+        const auto result = disabled.run_once();
+        REQUIRE_FALSE(result.scan_failed);
+        REQUIRE(result.failed == 0);
+        turn_one = env.cursor_of(service, session).turn_seq >= 1;
+        if (!turn_one) std::this_thread::sleep_for(25ms);
+    }
+    REQUIRE(turn_one);
+    env.pause(service, session);
+    REQUIRE(model.requests() == 1);
+    CHECK(model.body(0).find("directive-memory-alpha") != std::string::npos);
+    CHECK(model.body(0).find("[memory]") == std::string::npos);
+    CHECK(disabled.diagnostics().steps_submitted == 1);
+    CHECK(disabled.diagnostics().steps_with_memory == 0);
+    CHECK(disabled.diagnostics().recall_failures == 0);
+
+    // Phase 2: recall enabled for turn 2 -> the scoped memory reaches the prompt.
+    env.resume(service, session);
+    env.inject(service, session, "directive-memory-beta");
+    env.seed_memory(service, session, "a second memory about directive-memory-beta");
+    auto enabled_options = worker_options(env, 1);
+    enabled_options.memory_recall_limit = 4;
+    app::AutonomyWorker enabled(service, enabled_options);
+    bool turn_two = false;
+    for (int sweep = 0; sweep < 400 && !turn_two; ++sweep) {
+        const auto result = enabled.run_once();
+        REQUIRE_FALSE(result.scan_failed);
+        REQUIRE(result.failed == 0);
+        turn_two = env.cursor_of(service, session).turn_seq >= 2;
+        if (!turn_two) std::this_thread::sleep_for(25ms);
+    }
+    REQUIRE(turn_two);
+    env.pause(service, session);
+    REQUIRE(model.requests() == 2);
+    CHECK(model.body(1).find("directive-memory-beta") != std::string::npos);
+    CHECK(model.body(1).find("[memory]") != std::string::npos);
+    CHECK(model.body(1).find("a second memory about directive-memory-beta") !=
+          std::string::npos);
+    CHECK(model.body(1).find("foreign-branch-secret") == std::string::npos);
+    CHECK(enabled.diagnostics().steps_submitted == 1);
+    CHECK(enabled.diagnostics().steps_with_memory == 1);
+    CHECK(enabled.diagnostics().recall_failures == 0);
+
+    // Phase 3: a recall error degrades to a memory-less prompt and is counted once,
+    // without burning a model attempt or stalling the turn.
+    auto failing_service =
+        env.make_service(info.partition, std::make_shared<FailingRecallStore>());
+    env.resume(failing_service, session);
+    env.inject(failing_service, session, "directive-memory-gamma");
+    app::AutonomyWorker failing(failing_service, worker_options(env, 1));
+    bool turn_three = false;
+    for (int sweep = 0; sweep < 400 && !turn_three; ++sweep) {
+        const auto result = failing.run_once();
+        REQUIRE_FALSE(result.scan_failed);
+        REQUIRE(result.failed == 0);
+        turn_three = env.cursor_of(failing_service, session).turn_seq >= 3;
+        if (!turn_three) std::this_thread::sleep_for(25ms);
+    }
+    REQUIRE(turn_three);
+    env.pause(failing_service, session);
+    REQUIRE(model.requests() == 3);
+    CHECK(model.body(2).find("directive-memory-gamma") != std::string::npos);
+    CHECK(model.body(2).find("[memory]") == std::string::npos);
+    CHECK(failing.diagnostics().steps_submitted == 1);
+    CHECK(failing.diagnostics().steps_with_memory == 0);
+    CHECK(failing.diagnostics().recall_failures == 1);
+    CHECK(failing.diagnostics().steps_committed == 1);
+    CHECK_FALSE(failing.diagnostics().degraded());
 
     env.stop_task_worker(*task_worker);
 }

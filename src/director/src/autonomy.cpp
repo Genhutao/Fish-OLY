@@ -209,13 +209,34 @@ CommandId director_autonomy_advance_command(const DirectorScope& scope, SessionI
 Result<AutonomyPrompt> build_director_autonomy_prompt(
     std::span<const DirectorInjection> pending_injections,
     std::uint64_t after_injection_seq, std::uint64_t through_injection_seq,
-    std::span<const std::string_view> prior_outputs) {
+    std::span<const std::string_view> prior_outputs,
+    std::span<const std::string_view> recalled_memories) {
     if (after_injection_seq > through_injection_seq) {
         return unexpected(err("director.invalid_autonomy_prompt",
                               "injection window must not be reversed"));
     }
     AutonomyPrompt prompt;
     prompt.text = "Continue this session as an autonomous agent. Respond with your next turn.";
+    for (const auto memory : recalled_memories) {
+        if (prompt.memories_included >= max_director_autonomy_memories) {
+            prompt.memories_truncated = true;
+            break;
+        }
+        if (memory.empty() || memory.size() > max_director_autonomy_prompt_bytes) {
+            return unexpected(err("director.invalid_autonomy_prompt",
+                                  "recalled memory is outside the bounded form"));
+        }
+        std::string block;
+        block.reserve(memory.size() + 12);
+        block += "\n[memory] ";
+        block += memory;
+        if (prompt.text.size() + block.size() > max_director_autonomy_prompt_bytes) {
+            prompt.memories_truncated = true;
+            break;
+        }
+        prompt.text += block;
+        ++prompt.memories_included;
+    }
     const std::size_t skip_outputs = prior_outputs.size() > max_director_autonomy_prior_outputs
                                          ? prior_outputs.size() - max_director_autonomy_prior_outputs
                                          : 0;

@@ -30,7 +30,9 @@
 //     (HTTP POST .../director/autonomy/retry) which resets it to 'none' under CAS;
 //   * each new step prompt carries up to four recent `model.text.completed` outputs from
 //     the session stream (best-effort context) plus pending injections up to the turn's
-//     injection watermark.
+//     injection watermark, and up to `memory_recall_limit` recalled F3 memories from the
+//     exact scope (tenant, world, owner=actor, persona=actor, session) (best-effort
+//     context: recall errors never block a step and never burn a model attempt).
 //
 // The worker never uses the checkpoint as the source of truth for the task outcome (the
 // Cell receipt is the authority) and never turns an ambiguous COMMIT into a definite
@@ -65,6 +67,9 @@ struct AutonomyWorkerOptions {
     std::uint32_t max_output_bytes{2048};
     // Total attempts (1..8, default 3) for one model step before parking in 'failed'.
     std::uint32_t max_step_attempts{3};
+    // Recalled F3 memory blocks per step prompt (0..8, default 4). 0 disables memory
+    // context; an unconfigured memory store is skipped without counting a failure.
+    std::uint32_t memory_recall_limit{4};
     std::function<void(std::chrono::microseconds)> on_tick;
 };
 
@@ -73,6 +78,7 @@ struct AutonomyTickResult {
     std::uint32_t beats_issued{};
     std::uint32_t beats_replayed{};
     std::uint32_t steps_submitted{};
+    std::uint32_t steps_with_memory{};
     std::uint32_t steps_waiting{};
     std::uint32_t steps_committed{};
     std::uint32_t steps_retried{};
@@ -81,6 +87,7 @@ struct AutonomyTickResult {
     std::uint32_t skipped{};
     std::uint32_t unknown{};
     std::uint32_t failed{};
+    std::uint32_t recall_failures{};
     bool scan_failed{};
 };
 
@@ -94,6 +101,7 @@ struct AutonomyWorkerDiagnostics {
     std::uint64_t beats_issued{};
     std::uint64_t beats_replayed{};
     std::uint64_t steps_submitted{};
+    std::uint64_t steps_with_memory{};
     std::uint64_t steps_waiting{};
     std::uint64_t steps_committed{};
     std::uint64_t steps_retried{};
@@ -102,6 +110,7 @@ struct AutonomyWorkerDiagnostics {
     std::uint64_t skipped{};
     std::uint64_t unknown{};
     std::uint64_t failed{};
+    std::uint64_t recall_failures{};
     std::uint64_t scan_failures{};
     AutonomyTickResult last;
 
