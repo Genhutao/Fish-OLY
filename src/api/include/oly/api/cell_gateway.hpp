@@ -226,6 +226,13 @@ struct CellWorldListRequest {
     std::optional<oly::PrincipalId> created_by;
 };
 
+struct CellWorldOwnerListRequest {
+    world::WorldKey world;
+    oly::PrincipalId reader;
+    std::uint32_t limit{world::default_world_owner_list_limit};
+    std::optional<oly::PrincipalId> after_principal;
+};
+
 struct CellWorldRoleListRequest {
     world::WorldKey world;
     oly::PrincipalId reader;
@@ -1310,6 +1317,9 @@ public:
     }
     virtual Result<world::GrantPage> list_world_grants(const CellWorldGrantListRequest&) {
         return unexpected(err("cell.unsupported", "world grant listing is not supported"));
+    }
+    virtual Result<world::OwnerPage> list_world_owners(const CellWorldOwnerListRequest&) {
+        return unexpected(err("cell.unsupported", "world owner listing is not supported"));
     }
     virtual Result<CellAuthority> authority(const cell::StreamKey& stream,
                                             oly::PrincipalId reader,

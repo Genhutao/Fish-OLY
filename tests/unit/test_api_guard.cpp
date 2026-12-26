@@ -4,6 +4,9 @@
 #include "oly/api/api_guard.hpp"
 
 #include <atomic>
+#include <cstdint>
+#include <limits>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -87,4 +90,106 @@ TEST_CASE("审计环：定容覆盖 + 最新在前 + 快照不可变（无锁读
     e.path = "later";
     audit.record(std::move(e));
     CHECK(held->path == "/v1/thing/6");
+}
+
+TEST_CASE("审计环：键集游标与 decision/status 过滤分页无重复且不过期回绕", "[api][audit]") {
+    CHECK(valid_audit_decision_name("admit"));
+    CHECK(valid_audit_decision_name("rate_limited"));
+    CHECK(valid_audit_decision_name("table_full"));
+    CHECK(valid_audit_decision_name("anonymous"));
+    CHECK(valid_audit_decision_name("unknown_token"));
+    CHECK_FALSE(valid_audit_decision_name("Admit"));
+    CHECK_FALSE(valid_audit_decision_name(""));
+    CHECK_FALSE(valid_audit_decision_name("bogus"));
+
+    ApiAudit audit(10);
+    for (std::uint64_t i = 1; i <= 25; ++i) {
+        AuditEntry e;
+        e.at_ms = i * 10;
+        e.path = "/p/" + std::to_string(i);
+        e.decision = (i % 3 == 0) ? "rate_limited" : "admit";
+        e.status = (i % 3 == 0) ? 429u : 200u;
+        audit.record(std::move(e));
+    }
+    CHECK(audit.recorded() == 25);
+
+    // Retained window is seq 16..25. Full keyset walk with page size 3 must visit
+    // each retained entry exactly once in strictly descending seq order.
+    std::vector<std::uint64_t> walked;
+    std::optional<std::uint64_t> cursor;
+    while (true) {
+        ApiAuditQuery q;
+        q.limit = 3;
+        q.before_seq = cursor;
+        const auto page = audit.query(q);
+        REQUIRE(!page.entries.empty());
+        for (const auto& e : page.entries) walked.push_back(e->seq);
+        if (!page.truncated) break;
+        REQUIRE(page.entries.size() == 3);
+        cursor = page.entries.back()->seq;
+    }
+    const std::vector<std::uint64_t> expected_full{25, 24, 23, 22, 21, 20, 19, 18, 17, 16};
+    CHECK(walked == expected_full);
+
+    // Exact boundary: limit equal to remaining matches yields truncated=false.
+    {
+        ApiAuditQuery q;
+        q.limit = 10;
+        const auto page = audit.query(q);
+        REQUIRE(page.entries.size() == 10);
+        CHECK_FALSE(page.truncated);
+        q.before_seq = 21;
+        const auto tail = audit.query(q);
+        REQUIRE(tail.entries.size() == 5);
+        CHECK(tail.entries.front()->seq == 20);
+        CHECK(tail.entries.back()->seq == 16);
+        CHECK_FALSE(tail.truncated);
+    }
+
+    // Decision filter: multiples of 3 in retained window are 24, 21, 18.
+    {
+        ApiAuditQuery q;
+        q.limit = 2;
+        q.decision = "rate_limited";
+        const auto p1 = audit.query(q);
+        REQUIRE(p1.entries.size() == 2);
+        CHECK(p1.truncated);
+        CHECK(p1.entries[0]->seq == 24);
+        CHECK(p1.entries[1]->seq == 21);
+        q.before_seq = 21;
+        const auto p2 = audit.query(q);
+        REQUIRE(p2.entries.size() == 1);
+        CHECK(p2.entries[0]->seq == 18);
+        CHECK_FALSE(p2.truncated);
+
+        // Combined decision + status filters compose as AND.
+        q.status = 200u;
+        const auto none = audit.query(q);
+        CHECK(none.entries.empty());
+        CHECK_FALSE(none.truncated);
+
+        q.decision = "admit";
+        q.status = 200u;
+        q.limit = 2;
+        q.before_seq.reset();
+        const auto admit_page = audit.query(q);
+        REQUIRE(admit_page.entries.size() == 2);
+        CHECK(admit_page.entries[0]->seq == 25);
+        CHECK(admit_page.entries[1]->seq == 23);
+        CHECK(admit_page.truncated);
+    }
+
+    // Cursors outside the retained window or at zero return empty pages safely.
+    {
+        ApiAuditQuery q;
+        q.before_seq = 16;   // exclusive upper bound below oldest retained (16)
+        CHECK(audit.query(q).entries.empty());
+        CHECK_FALSE(audit.query(q).truncated);
+        q.before_seq = 5;    // already evicted window
+        CHECK(audit.query(q).entries.empty());
+        q.before_seq = 0;    // invalid cursor value handled fail-empty
+        CHECK(audit.query(q).entries.empty());
+        q.before_seq = std::numeric_limits<std::uint64_t>::max();   // clamped to newest
+        CHECK(audit.query(q).entries.front()->seq == 25);
+    }
 }

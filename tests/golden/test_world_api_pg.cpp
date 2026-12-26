@@ -14,6 +14,7 @@
 #include <boost/beast/http.hpp>
 #include <boost/json.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <initializer_list>
@@ -796,4 +797,78 @@ TEST_CASE("World PG HTTP lists readable worlds with bounded pages and permission
     listed = body_at(api.get("/v1/cell/worlds", "world-member-read"), 200);
     CHECK(listed.at("worlds").as_array().empty());
     CHECK_FALSE(listed.at("truncated").as_bool());
+}
+
+TEST_CASE("World PG HTTP pages world owners with keyset cursors",
+          "[integration][api][cell][world]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL world HTTP e2e skipped");
+    WorldApiFixture api{*pg};
+    body_at(api.post("/v1/cell/worlds",
+                     api.create_world_body(pg->next_id<CommandId>(), "canon-owners"),
+                     "world-owner-admin"),
+            201);
+
+    // Listing owners requires read scope and world read permission.
+    require_error(api.get(api.world_path("/owners"), "world-owner-admin"), 403,
+                  "insufficient_scope");
+    const auto initial = body_at(api.get(api.world_path("/owners")), 200);
+    CHECK(jstr(initial.at("world")) == api.world_id.str());
+    CHECK(jstr(initial.at("tenant")) == api.tenant.str());
+    REQUIRE(initial.at("owners").as_array().size() == 1);
+    CHECK(jstr(initial.at("owners").as_array()[0].as_object().at("principal")) ==
+          api.owner.str());
+    CHECK_FALSE(initial.at("truncated").as_bool());
+
+    std::vector<std::string> expected{api.owner.str()};
+    for (const PrincipalId& principal : {api.writer, api.member,
+                                         pg->next_id<PrincipalId>(),
+                                         pg->next_id<PrincipalId>()}) {
+        body_at(api.post(api.world_path("/owners"),
+                         bj::object{{"principal", principal.str()},
+                                    {"command", pg->next_id<CommandId>().str()}},
+                         "world-owner-admin"),
+                200);
+        expected.push_back(principal.str());
+    }
+
+    // Keyset walk with limit=2 visits all 5 owners across three non-overlapping pages.
+    std::vector<std::string> walked;
+    std::string after;
+    while (true) {
+        const std::string suffix =
+            "/owners?limit=2" + (after.empty() ? "" : "&after_principal=" + after);
+        const auto page = body_at(api.get(api.world_path(suffix)), 200);
+        for (const auto& item : page.at("owners").as_array()) {
+            const auto& obj = item.as_object();
+            const auto principal = jstr(obj.at("principal"));
+            CHECK(principal != PrincipalId{}.str());
+            CHECK(obj.at("created_at_ms").is_int64());
+            walked.push_back(principal);
+        }
+        if (!page.at("truncated").as_bool()) {
+            CHECK(page.at("owners").as_array().size() == 1);
+            break;
+        }
+        REQUIRE(page.at("owners").as_array().size() == 2);
+        after = jstr(page.at("owners").as_array()[1].as_object().at("principal"));
+    }
+    REQUIRE(walked.size() == 5);
+    for (const auto& principal : expected) {
+        CHECK(std::count(walked.begin(), walked.end(), principal) == 1);
+    }
+    std::sort(walked.begin(), walked.end());
+    auto sorted_expected = expected;
+    std::sort(sorted_expected.begin(), sorted_expected.end());
+    CHECK(walked == sorted_expected);
+
+    // Outsider has no world read permission; malformed query values are strict 400.
+    require_error(api.get(api.world_path("/owners"), "world-outsider-read"), 403,
+                  "world.permission_denied");
+    for (const char* suffix : {
+             "/owners?limit=", "/owners?limit=0", "/owners?limit=257", "/owners?limit=abc",
+             "/owners?after_principal=", "/owners?after_principal=not-a-ulid",
+             "/owners?after_principal=00000000000000000000000000"}) {
+        require_error(api.get(api.world_path(suffix)), 400, "validation_failed");
+    }
 }

@@ -178,6 +178,13 @@ struct RoleListRequest {
     std::optional<std::string> after_role;
 };
 
+struct OwnerListRequest {
+    WorldKey key;
+    PrincipalId reader;
+    std::uint32_t limit{default_world_owner_list_limit};
+    std::optional<PrincipalId> after_principal;
+};
+
 struct GrantListRequest {
     WorldKey key;
     PrincipalId reader;
@@ -214,6 +221,8 @@ public:
     // include revoked rows when state=all and never mask expired effective permissions.
     virtual Result<RolePage> list_world_roles(const RoleListRequest& request) = 0;
     virtual Result<GrantPage> list_world_grants(const GrantListRequest& request) = 0;
+    // Owner pages walk world_owners by principal_id ascending without embedding canon.
+    virtual Result<OwnerPage> list_world_owners(const OwnerListRequest& request) = 0;
 };
 
 } // namespace oly::world

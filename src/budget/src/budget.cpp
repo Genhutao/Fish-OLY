@@ -1155,6 +1155,52 @@ Result<void> validate_list_due_budget_reservations_request(
     return {};
 }
 
+Result<void> validate_list_budget_roles_request(const ListBudgetRolesRequest& request) {
+    if (auto tenant = validate_budget_tenant(request.tenant); !tenant) return tenant;
+    if (auto actor = validate_actor(request.actor); !actor) return actor;
+    if (auto page = validate_page_limit(request.limit, max_budget_role_page); !page) return page;
+    // Keyset cursor: (role_name, revision) is an exclusive pair ordered by both.
+    const bool has_name = request.after_role_name.has_value();
+    const bool has_revision = request.after_revision.has_value();
+    if (has_name != has_revision) {
+        return unexpected(err("budget.invalid_cursor",
+                              "role cursor requires both after_role_name and after_revision"));
+    }
+    if (has_name && !valid_budget_role_name(*request.after_role_name)) {
+        return unexpected(err("budget.invalid_role", "invalid role cursor"));
+    }
+    if (has_revision &&
+        (*request.after_revision == 0 ||
+         *request.after_revision >
+             static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))) {
+        return unexpected(err("budget.invalid_cursor", "role revision cursor must be positive bigint"));
+    }
+    return {};
+}
+
+Result<void> validate_list_budget_grants_request(const ListBudgetGrantsRequest& request) {
+    if (auto tenant = validate_budget_tenant(request.tenant); !tenant) return tenant;
+    if (auto actor = validate_actor(request.actor); !actor) return actor;
+    if (auto page = validate_page_limit(request.limit, max_budget_grant_page); !page) return page;
+    if (request.principal.has_value() && request.principal->is_nil()) {
+        return unexpected(err("budget.invalid_principal", "principal filter must be non-nil"));
+    }
+    if (request.after_grant.has_value() && request.after_grant->is_nil()) {
+        return unexpected(err("budget.invalid_cursor", "grant cursor must be non-nil"));
+    }
+    return {};
+}
+
+Result<void> validate_list_budget_owners_request(const ListBudgetOwnersRequest& request) {
+    if (auto tenant = validate_budget_tenant(request.tenant); !tenant) return tenant;
+    if (auto actor = validate_actor(request.actor); !actor) return actor;
+    if (auto page = validate_page_limit(request.limit, max_budget_owner_page); !page) return page;
+    if (request.after_principal.has_value() && request.after_principal->is_nil()) {
+        return unexpected(err("budget.invalid_cursor", "owner cursor must be non-nil"));
+    }
+    return {};
+}
+
 Result<void> validate_budget_period_report_request(
     const BudgetPeriodReportRequest& request) {
     if (auto scope = validate_ledger_scope(request.tenant, request.unit); !scope) return scope;

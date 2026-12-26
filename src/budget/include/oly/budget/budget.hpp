@@ -702,6 +702,9 @@ Result<void> validate_list_budget_reservations_request(
     const ListBudgetReservationsRequest& request);
 Result<void> validate_list_due_budget_reservations_request(
     const ListDueBudgetReservationsRequest& request);
+Result<void> validate_list_budget_roles_request(const ListBudgetRolesRequest& request);
+Result<void> validate_list_budget_grants_request(const ListBudgetGrantsRequest& request);
+Result<void> validate_list_budget_owners_request(const ListBudgetOwnersRequest& request);
 Result<void> validate_budget_period_report_request(
     const BudgetPeriodReportRequest& request);
 

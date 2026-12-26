@@ -18,6 +18,7 @@
 #include <boost/beast/http.hpp>
 #include <boost/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -28,6 +29,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 using namespace oly;
 using namespace oly::test;
@@ -633,6 +635,71 @@ TEST_CASE("F4 budget HTTP lifecycle, tree, reservations, governance and carry",
     CHECK(number(issued_grant.at("remaining_depth")) == 0);
     CHECK(issued_grant.at("revoked_at_ms").is_null());
     const auto grant_id = bg::BudgetGrantId::from_string(jstr(issued_grant.at("grant_id")));
+
+    // Governance list keyset walks and strict query parameter validation.
+    const auto publish_alpha = body_at(
+        api.post("/v1/cell/budget/roles",
+                 BudgetApiFixture::role_body("alpha", bg::budget_perm_read, 0,
+                                             pg->next_id<CommandId>()),
+                 "budget-owner-admin"),
+        200);
+    CHECK(jstr(publish_alpha.at("state")) == "role_published");
+    const auto all_roles = body_at(api.get("/v1/cell/budget/roles", "budget-owner-read"), 200);
+    REQUIRE(all_roles.at("roles").as_array().size() >= 2);
+    {
+        std::vector<std::string> seen;
+        std::string cursor_role;
+        std::string cursor_rev;
+        while (true) {
+            std::string target = "/v1/cell/budget/roles?limit=1";
+            if (!cursor_role.empty()) {
+                target += "&after_role=" + cursor_role + "&after_revision=" + cursor_rev;
+            }
+            const auto page = body_at(api.get(target, "budget-owner-read"), 200);
+            REQUIRE(page.at("roles").as_array().size() == 1);
+            const auto& row = page.at("roles").as_array()[0].as_object();
+            const auto name = jstr(row.at("role_name"));
+            const auto key = name + ":" + std::to_string(number(row.at("revision")));
+            CHECK(std::find(seen.begin(), seen.end(), key) == seen.end());
+            seen.push_back(key);
+            if (!page.at("truncated").as_bool()) break;
+            cursor_role = name;
+            cursor_rev = std::to_string(number(row.at("revision")));
+        }
+        CHECK(seen.size() == all_roles.at("roles").as_array().size());
+    }
+    for (const char* target : {
+             "/v1/cell/budget/roles?limit=",
+             "/v1/cell/budget/roles?limit=0",
+             "/v1/cell/budget/roles?limit=129",
+             "/v1/cell/budget/roles?after_role=alpha",
+             "/v1/cell/budget/roles?after_revision=1",
+             "/v1/cell/budget/roles?after_role=",
+             "/v1/cell/budget/roles?after_role=BadName&after_revision=1",
+             "/v1/cell/budget/roles?after_role=alpha&after_revision=",
+             "/v1/cell/budget/roles?after_role=alpha&after_revision=0"}) {
+        require_error(api.get(target, "budget-owner-read"), 400, "validation_failed");
+    }
+
+    const auto grants_page1 =
+        body_at(api.get("/v1/cell/budget/role-grants?limit=1", "budget-owner-read"), 200);
+    REQUIRE(grants_page1.at("grants").as_array().size() == 1);
+    CHECK_FALSE(grants_page1.at("truncated").as_bool());
+    const auto other_principal = pg->next_id<PrincipalId>();
+    const auto filtered_grants = body_at(
+        api.get("/v1/cell/budget/role-grants?principal=" + other_principal.str(),
+                "budget-owner-read"),
+        200);
+    CHECK(filtered_grants.at("grants").as_array().empty());
+    CHECK_FALSE(filtered_grants.at("truncated").as_bool());
+    for (const std::string& target : {
+             std::string{"/v1/cell/budget/role-grants?limit="},
+             std::string{"/v1/cell/budget/role-grants?after_grant="},
+             std::string{"/v1/cell/budget/role-grants?after_grant=00000000000000000000000000"},
+             std::string{"/v1/cell/budget/role-grants?principal="},
+             std::string{"/v1/cell/budget/role-grants?principal=00000000000000000000000000"}}) {
+        require_error(api.get(target, "budget-owner-read"), 400, "validation_failed");
+    }
     REQUIRE(grant_id.has_value());
 
     // The limited principal may read while its grant is live...
@@ -928,6 +995,26 @@ TEST_CASE("F4 budget HTTP lifecycle, tree, reservations, governance and carry",
     CHECK(jstr(effect_of(added_owner).at("owner").as_object().at("principal")) ==
           api.restricted.str());
     CHECK(number(effect_of(added_owner).at("owners_remaining")) == 2);
+
+    const auto owners_p1 =
+        body_at(api.get("/v1/cell/budget/owners?limit=1", "budget-owner-read"), 200);
+    REQUIRE(owners_p1.at("owners").as_array().size() == 1);
+    CHECK(owners_p1.at("truncated").as_bool());
+    const auto owner_cursor = jstr(owners_p1.at("owners").as_array()[0].as_object().at("principal"));
+    const auto owners_p2 = body_at(
+        api.get("/v1/cell/budget/owners?limit=1&after_principal=" + owner_cursor,
+                "budget-owner-read"),
+        200);
+    REQUIRE(owners_p2.at("owners").as_array().size() == 1);
+    CHECK(jstr(owners_p2.at("owners").as_array()[0].as_object().at("principal")) != owner_cursor);
+    CHECK_FALSE(owners_p2.at("truncated").as_bool());
+    for (const char* target : {
+             "/v1/cell/budget/owners?limit=",
+             "/v1/cell/budget/owners?limit=0",
+             "/v1/cell/budget/owners?after_principal=",
+             "/v1/cell/budget/owners?after_principal=00000000000000000000000000"}) {
+        require_error(api.get(target, "budget-owner-read"), 400, "validation_failed");
+    }
 
     const auto removed_owner = body_at(
         api.post("/v1/cell/budget/owners/" + api.restricted.str() + "/remove",

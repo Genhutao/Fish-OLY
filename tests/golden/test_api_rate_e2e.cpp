@@ -12,6 +12,7 @@
 #include <boost/asio.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
+#include <boost/json.hpp>
 
 #include <chrono>
 #include <filesystem>
@@ -22,6 +23,7 @@
 namespace beast = boost::beast;
 namespace http = beast::http;
 namespace net = boost::asio;
+namespace bj = boost::json;
 using tcp = net::ip::tcp;
 using namespace oly;
 
@@ -139,6 +141,64 @@ TEST_CASE("开放 API e2e：按令牌限流 + 独立审计读面", "[golden][api
     CHECK(body.find("svc-rate") == std::string::npos);            // 凭据原文不进审计
     CHECK(body.find("\"limited\":1") != std::string::npos);
     CHECK(body.find("\"recorded\":") != std::string::npos);
+
+    // ④ 审计读面键集分页、裁决/状态过滤与严格参数校验（错误统一 validation_failed）。
+    // Each probe uses a fresh admin-scoped token so the burst=2 per-token limiter never
+    // rate-limits the probe itself and obscures the pagination/filter assertions.
+    const auto parsed = bj::parse(audit.body()).as_object();
+    REQUIRE(parsed.at("truncated").is_bool());
+    int probe_index = 0;
+    const auto probe = [&](const std::string& target) {
+        const std::string token = "tok-audit-probe-" + std::to_string(++probe_index);
+        s.auth().register_token(token, root);
+        return http_call(*port, http::verb::get, target, {},
+                         {{"Authorization", "Bearer " + token}});
+    };
+
+    const auto limited_page = probe("/v1/auth/audit?limit=2");
+    REQUIRE(limited_page.result_int() == 200);
+    const auto lp = bj::parse(limited_page.body()).as_object();
+    REQUIRE(lp.at("entries").as_array().size() == 2);
+    CHECK(lp.at("truncated").as_bool());
+    const auto seq_a =
+        lp.at("entries").as_array()[0].as_object().at("seq").to_number<std::uint64_t>();
+    const auto seq_b =
+        lp.at("entries").as_array()[1].as_object().at("seq").to_number<std::uint64_t>();
+    CHECK(seq_a > seq_b);
+
+    const auto next_url =
+        "/v1/auth/audit?limit=2&before_seq=" + std::to_string(seq_b);
+    const auto next_page = probe(next_url);
+    REQUIRE(next_page.result_int() == 200);
+    for (const auto& item : bj::parse(next_page.body()).as_object().at("entries").as_array()) {
+        CHECK(item.as_object().at("seq").to_number<std::uint64_t>() < seq_b);
+    }
+
+    const auto filtered = probe("/v1/auth/audit?decision=rate_limited&status=429");
+    REQUIRE(filtered.result_int() == 200);
+    const auto fp_rows = bj::parse(filtered.body()).as_object().at("entries").as_array();
+    REQUIRE(!fp_rows.empty());
+    for (const auto& item : fp_rows) {
+        CHECK(std::string_view(item.as_object().at("decision").as_string()) == "rate_limited");
+        CHECK(item.as_object().at("status").to_number<std::uint64_t>() == 429);
+    }
+
+    // Substring lookalike parameter (xlimit=) must NOT be read as limit=.
+    const auto lookalike = probe("/v1/auth/audit?xlimit=1");
+    REQUIRE(lookalike.result_int() == 200);
+    CHECK(bj::parse(lookalike.body()).as_object().at("entries").as_array().size() > 1);
+
+    for (const std::string bad : {
+             "limit=", "limit=0", "limit=513", "limit=abc", "limit=-1",
+             "before_seq=", "before_seq=0", "before_seq=abc",
+             "decision=", "decision=bogus",
+             "status=", "status=99", "status=600", "status=abc"}) {
+        const auto res = probe("/v1/auth/audit?" + bad);
+        INFO("bad query: " << bad);
+        CHECK(res.result_int() == 400);
+        CHECK(bj::parse(res.body()).as_object().at("error").as_object().at("code").as_string() ==
+              "validation_failed");
+    }
 
     s.stop();
 }

@@ -15,8 +15,10 @@
 #include "oly/core/id.hpp"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -87,6 +89,26 @@ struct AuditEntry {
     unsigned status = 0;
 };
 
+inline constexpr std::size_t default_api_audit_page_limit = 64;
+inline constexpr std::size_t max_api_audit_page_limit = 512;
+
+// Closed set of gate decisions emitted by the HTTP server gate.
+bool valid_audit_decision_name(std::string_view name) noexcept;
+
+// Keyset query over retained ring entries ordered by seq descending. before_seq is an
+// exclusive upper bound on entry seq (first page omits it); filters apply before limit.
+struct ApiAuditQuery {
+    std::size_t limit{default_api_audit_page_limit};
+    std::optional<std::uint64_t> before_seq;
+    std::optional<std::string> decision;
+    std::optional<unsigned> status;
+};
+
+struct ApiAuditPage {
+    std::vector<std::shared_ptr<const AuditEntry>> entries;
+    bool truncated{};
+};
+
 // 定容环形审计（RCU 家族）：槽数装配期定容；写覆盖最旧，不随请求增长内存。
 class ApiAudit {
 public:
@@ -96,6 +118,9 @@ public:
 
     // 最新在前，最多 limit 条；快照不可变，读侧无锁。
     std::vector<std::shared_ptr<const AuditEntry>> snapshot(std::size_t limit) const;
+
+    // Keyset/filtered page over the retained ring; entries are immutable once loaded.
+    ApiAuditPage query(const ApiAuditQuery& request) const;
 
     std::uint64_t recorded() const noexcept { return seq_.load(std::memory_order_relaxed); }
     std::size_t capacity() const noexcept { return slots_.size(); }

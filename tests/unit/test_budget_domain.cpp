@@ -1986,3 +1986,80 @@ TEST_CASE("Budget read page validators bound limits and keyset cursors", "[budge
     report.period_no = 0;
     check_error(validate_budget_period_report_request(report), "budget.invalid_period_no");
 }
+
+TEST_CASE("Budget governance role grant owner list validators enforce bounds and pairs",
+          "[budget]") {
+    const auto tenant = tenant_a();
+    const auto actor = make_id<PrincipalId>(0x201);
+    const auto other = make_id<PrincipalId>(0x202);
+
+    ListBudgetRolesRequest roles;
+    roles.tenant = tenant;
+    roles.actor = actor;
+    CHECK(validate_list_budget_roles_request(roles).has_value());
+    roles.after_role_name = "alpha";
+    check_error(validate_list_budget_roles_request(roles), "budget.invalid_cursor");
+    roles.after_role_name.reset();
+    roles.after_revision = 1;
+    check_error(validate_list_budget_roles_request(roles), "budget.invalid_cursor");
+    roles.after_role_name = "alpha";
+    roles.after_revision = 1;
+    CHECK(validate_list_budget_roles_request(roles).has_value());
+    roles.after_revision = 0;
+    check_error(validate_list_budget_roles_request(roles), "budget.invalid_cursor");
+    roles.after_revision = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1;
+    check_error(validate_list_budget_roles_request(roles), "budget.invalid_cursor");
+    roles.after_revision = 1;
+    roles.after_role_name = "";
+    check_error(validate_list_budget_roles_request(roles), "budget.invalid_role");
+    roles.after_role_name = "owner";
+    check_error(validate_list_budget_roles_request(roles), "budget.invalid_role");
+    roles.after_role_name = "BadName";
+    check_error(validate_list_budget_roles_request(roles), "budget.invalid_role");
+    roles.after_role_name = "alpha";
+    roles.limit = 0;
+    check_error(validate_list_budget_roles_request(roles), "budget.invalid_page");
+    roles.limit = max_budget_role_page + 1;
+    check_error(validate_list_budget_roles_request(roles), "budget.invalid_page");
+    roles.limit = max_budget_role_page;
+    roles.tenant = cell::TenantId{};
+    check_error(validate_list_budget_roles_request(roles), "budget.invalid_tenant");
+    roles.tenant = tenant;
+    roles.actor = PrincipalId{};
+    check_error(validate_list_budget_roles_request(roles), "budget.invalid_actor");
+
+    ListBudgetGrantsRequest grants;
+    grants.tenant = tenant;
+    grants.actor = actor;
+    grants.principal = other;
+    grants.after_grant = make_id<BudgetGrantId>(0x303);
+    CHECK(validate_list_budget_grants_request(grants).has_value());
+    grants.principal = PrincipalId{};
+    check_error(validate_list_budget_grants_request(grants), "budget.invalid_principal");
+    grants.principal = other;
+    grants.after_grant = BudgetGrantId{};
+    check_error(validate_list_budget_grants_request(grants), "budget.invalid_cursor");
+    grants.after_grant.reset();
+    grants.limit = 0;
+    check_error(validate_list_budget_grants_request(grants), "budget.invalid_page");
+    grants.limit = max_budget_grant_page + 1;
+    check_error(validate_list_budget_grants_request(grants), "budget.invalid_page");
+    grants.limit = 1;
+    grants.actor = PrincipalId{};
+    check_error(validate_list_budget_grants_request(grants), "budget.invalid_actor");
+
+    ListBudgetOwnersRequest owners;
+    owners.tenant = tenant;
+    owners.actor = actor;
+    owners.after_principal = other;
+    CHECK(validate_list_budget_owners_request(owners).has_value());
+    owners.after_principal = PrincipalId{};
+    check_error(validate_list_budget_owners_request(owners), "budget.invalid_cursor");
+    owners.after_principal.reset();
+    owners.limit = 0;
+    check_error(validate_list_budget_owners_request(owners), "budget.invalid_page");
+    owners.limit = max_budget_owner_page + 1;
+    check_error(validate_list_budget_owners_request(owners), "budget.invalid_page");
+    owners.limit = max_budget_owner_page;
+    CHECK(validate_list_budget_owners_request(owners).has_value());
+}

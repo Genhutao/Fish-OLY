@@ -3498,18 +3498,42 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             return err_res(403, "forbidden", "api audit is owner-only");
         if (admin_scope_denied(*cred))
             return err_res(403, "insufficient_scope", "scope admin required");
-        std::size_t limit = 64;
-        if (const auto p = query.find("limit="); p != std::string_view::npos) {
-            const auto raw = query.substr(p + 6);
-            const auto comma = raw.find('&');
-            const auto text = std::string{raw.substr(0, comma)};
-            try {
-                const auto v = std::stoull(text);
-                if (v > 0 && v <= 512) limit = static_cast<std::size_t>(v);
-            } catch (...) {
-                return err_res(400, "bad_request", "invalid limit");
+        api::ApiAuditQuery audit_query;
+        const auto limit_q = raw_query_param(query, "limit", 20);
+        if (limit_q.present) {
+            const auto parsed = limit_q.valid ? parse_u64_text(limit_q.value) : std::nullopt;
+            if (!parsed || *parsed == 0 || *parsed > api::max_api_audit_page_limit) {
+                return err_res(400, "validation_failed", "limit must be 1..512");
             }
+            audit_query.limit = static_cast<std::size_t>(*parsed);
         }
+        const auto before_q = raw_query_param(query, "before_seq", 20);
+        if (before_q.present) {
+            const auto parsed =
+                before_q.valid ? parse_u64_text(before_q.value) : std::nullopt;
+            if (!parsed || *parsed == 0) {
+                return err_res(400, "validation_failed",
+                               "before_seq must be a positive integer");
+            }
+            audit_query.before_seq = *parsed;
+        }
+        const auto decision_q = raw_query_param(query, "decision", 32);
+        if (decision_q.present) {
+            if (!decision_q.valid || !api::valid_audit_decision_name(decision_q.value)) {
+                return err_res(400, "validation_failed",
+                               "decision must be admit|rate_limited|table_full|anonymous|unknown_token");
+            }
+            audit_query.decision = decision_q.value;
+        }
+        const auto status_q = raw_query_param(query, "status", 3);
+        if (status_q.present) {
+            const auto parsed = status_q.valid ? parse_u64_text(status_q.value) : std::nullopt;
+            if (!parsed || *parsed < 100 || *parsed > 599) {
+                return err_res(400, "validation_failed", "status must be 100..599");
+            }
+            audit_query.status = static_cast<unsigned>(*parsed);
+        }
+        const auto page = impl.api_audit().query(audit_query);
         bj::object out;
         out["recorded"] = impl.api_audit().recorded();
         out["capacity"] = static_cast<uint64_t>(impl.api_audit().capacity());
@@ -3520,7 +3544,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
         out["limited"] = impl.rate_limiter().limited();
         out["table_full"] = impl.rate_limiter().table_full();
         bj::array rows;
-        for (const auto& e : impl.api_audit().snapshot(limit)) {
+        for (const auto& e : page.entries) {
             bj::object row;
             row["seq"] = e->seq;
             row["at_ms"] = e->at_ms;
@@ -3538,6 +3562,7 @@ http::response<http::string_body> handle_route(Server::Impl& impl,
             rows.push_back(std::move(row));
         }
         out["entries"] = std::move(rows);
+        out["truncated"] = page.truncated;
         return json_res(200, std::move(out));
     }
 
@@ -7201,7 +7226,8 @@ struct QueryU64 {
     std::uint64_t value{};
 };
 
-QueryU64 query_u64_checked(const std::string_view query, const std::string_view key) {    const std::string needle = std::string{key} + "=";
+QueryU64 query_u64_checked(const std::string_view query, const std::string_view key) {
+    const std::string needle = std::string{key} + "=";
     std::size_t pos = 0;
     while ((pos = query.find(needle, pos)) != std::string_view::npos) {
         const bool clean_head = pos == 0 || query[pos - 1] == '&';
@@ -7212,7 +7238,7 @@ QueryU64 query_u64_checked(const std::string_view query, const std::string_view 
         const auto text =
             query.substr(begin, end == std::string_view::npos ? std::string_view::npos
                                                               : end - begin);
-        if (text.empty()) return QueryU64{};
+        if (text.empty()) return QueryU64{true, false, 0};
         std::uint64_t value = 0;
         const auto res = std::from_chars(text.data(), text.data() + text.size(), value);
         if (res.ec == std::errc{} && res.ptr == text.data() + text.size()) {
@@ -8948,6 +8974,59 @@ awaitable<http::response<http::string_body>> handle_cell(
         body["created_by"] = w.world.created_by.str();
         body["version"] = cell_http::version_json(w.version);
         body["permissions"] = w.reader_permissions;
+        co_return json_res(200, std::move(body));
+    }
+
+    // GET /v1/cell/worlds/{world}/owners (bounded keyset page by principal id)
+    if (req.method() == http::verb::get && seg.size() == 5 && seg[2] == "worlds" &&
+        seg[4] == "owners") {
+        if (!cred->allows(api::kScopeRead))
+            co_return err_res(403, "insufficient_scope", "scope read required");
+        const auto world_id = cell_http::parse_path_id<world::WorldId>(seg[3], "world");
+        if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
+        const world::WorldKey world_key{*tenant, *world_id};
+
+        CellWorldOwnerListRequest request;
+        request.world = world_key;
+        request.reader = cred->principal;
+        const auto limit_q = raw_query_param(query, "limit", 20);
+        if (limit_q.present) {
+            const auto parsed = limit_q.valid ? parse_u64_text(limit_q.value) : std::nullopt;
+            if (!parsed || *parsed == 0 || *parsed > world::max_world_owner_list_limit) {
+                co_return err_res(400, "validation_failed", "limit must be 1..256");
+            }
+            request.limit = static_cast<std::uint32_t>(*parsed);
+        }
+        const auto after_q = raw_query_param(query, "after_principal", 26);
+        if (after_q.present) {
+            const auto parsed = after_q.valid ? PrincipalId::from_string(after_q.value)
+                                              : std::nullopt;
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed",
+                                  "after_principal must be a non-nil ULID");
+            }
+            request.after_principal = *parsed;
+        }
+        auto page = co_await impl.cell_offload<Result<world::OwnerPage>>(
+            [gateway, request]() { return gateway->list_world_owners(request); });
+        if (!page) co_return err_res(503, page.error().code, page.error().message);
+        if (!page->has_value()) {
+            co_return err_res(cell_http::status_for(page->error()), page->error().code,
+                              page->error().message);
+        }
+        bj::array items;
+        for (const auto& owner : (**page).owners) {
+            bj::object item;
+            item["principal"] = owner.principal.str();
+            item["granted_by"] = owner.granted_by.str();
+            item["created_at_ms"] = owner.created_at.value;
+            items.push_back(std::move(item));
+        }
+        bj::object body;
+        body["tenant"] = tenant->str();
+        body["world"] = world_key.world.str();
+        body["owners"] = std::move(items);
+        body["truncated"] = (**page).truncated;
         co_return json_res(200, std::move(body));
     }
 
@@ -11901,14 +11980,27 @@ awaitable<http::response<http::string_body>> handle_cell(
             co_return err_res(400, "validation_failed", "limit is out of range");
         }
         if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
-        if (const auto after = cell_http::query_text(query, "after_role"); after) {
-            request.after_role_name = *after;
-        }
+        const auto after_q =
+            raw_query_param(query, "after_role", budget::max_budget_role_name_bytes);
         const auto after_revision = cell_http::query_u64_checked(query, "after_revision");
-        if (after_revision.present && !after_revision.valid) {
-            co_return err_res(400, "validation_failed", "after_revision is invalid");
+        if (after_q.present != after_revision.present) {
+            co_return err_res(400, "validation_failed",
+                              "after_role and after_revision must be provided together");
         }
-        if (after_revision.present) request.after_revision = after_revision.value;
+        if (after_q.present) {
+            if (!after_q.valid || !budget::valid_budget_role_name(after_q.value)) {
+                co_return err_res(400, "validation_failed", "after_role is invalid");
+            }
+            request.after_role_name = after_q.value;
+        }
+        if (after_revision.present) {
+            if (!after_revision.valid || after_revision.value == 0 ||
+                after_revision.value >
+                    static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                co_return err_res(400, "validation_failed", "after_revision is invalid");
+            }
+            request.after_revision = after_revision.value;
+        }
         auto page = co_await impl.cell_offload<Result<budget::BudgetRolePage>>(
             [gateway, request]() { return gateway->list_budget_roles(request); });
         if (!page) co_return err_res(503, page.error().code, page.error().message);
@@ -11984,8 +12076,11 @@ awaitable<http::response<http::string_body>> handle_cell(
         CellBudgetListGrantsRequest request;
         request.tenant = *tenant;
         request.reader = cred->principal;
-        if (const auto principal = cell_http::query_text(query, "principal"); principal) {
-            const auto parsed = PrincipalId::from_string(*principal);
+        const auto principal_q = raw_query_param(query, "principal", 26);
+        if (principal_q.present) {
+            const auto parsed = principal_q.valid
+                                    ? PrincipalId::from_string(principal_q.value)
+                                    : std::nullopt;
             if (!parsed || parsed->is_nil()) {
                 co_return err_res(400, "validation_failed", "principal is invalid");
             }
@@ -11997,8 +12092,11 @@ awaitable<http::response<http::string_body>> handle_cell(
             co_return err_res(400, "validation_failed", "limit is out of range");
         }
         if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
-        if (const auto after = cell_http::query_text(query, "after_grant"); after) {
-            const auto parsed = budget::BudgetGrantId::from_string(*after);
+        const auto after_q = raw_query_param(query, "after_grant", 26);
+        if (after_q.present) {
+            const auto parsed =
+                after_q.valid ? budget::BudgetGrantId::from_string(after_q.value)
+                              : std::nullopt;
             if (!parsed || parsed->is_nil()) {
                 co_return err_res(400, "validation_failed", "after_grant is invalid");
             }
@@ -12137,8 +12235,10 @@ awaitable<http::response<http::string_body>> handle_cell(
             co_return err_res(400, "validation_failed", "limit is out of range");
         }
         if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
-        if (const auto after = cell_http::query_text(query, "after_principal"); after) {
-            const auto parsed = PrincipalId::from_string(*after);
+        const auto after_q = raw_query_param(query, "after_principal", 26);
+        if (after_q.present) {
+            const auto parsed = after_q.valid ? PrincipalId::from_string(after_q.value)
+                                              : std::nullopt;
             if (!parsed || parsed->is_nil()) {
                 co_return err_res(400, "validation_failed", "after_principal is invalid");
             }

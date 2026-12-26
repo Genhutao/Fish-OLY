@@ -644,4 +644,19 @@ Result<world::GrantPage> read_world_grants(cell::PostgresCellStore& store,
     return store.list_world_grants(store_request);
 }
 
+Result<world::OwnerPage> read_world_owners(cell::PostgresCellStore& store,
+                                           const ListWorldOwnersRequest& request) {
+    if (!valid_world_key(request.world) || request.reader.is_nil() ||
+        request.limit == 0 || request.limit > world::max_world_owner_list_limit ||
+        (request.after_principal && request.after_principal->is_nil())) {
+        return unexpected(err("world.invalid_command", "invalid world owner list request"));
+    }
+    world::OwnerListRequest store_request;
+    store_request.key = request.world;
+    store_request.reader = request.reader;
+    store_request.limit = request.limit;
+    store_request.after_principal = request.after_principal;
+    return store.list_world_owners(store_request);
+}
+
 } // namespace oly::cell_svc::detail

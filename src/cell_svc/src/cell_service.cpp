@@ -781,6 +781,11 @@ Result<world::GrantPage> CellService::list_world_grants(
     return detail::read_world_grants(*impl_->store, request);
 }
 
+Result<world::OwnerPage> CellService::list_world_owners(
+    const ListWorldOwnersRequest& request) {
+    return detail::read_world_owners(*impl_->store, request);
+}
+
 WorldCommandOutcome CellService::create_scene(const CreateSceneRequest& request) {
     return detail::execute_create_scene(impl_->options, *impl_->store, impl_->ids,
                                         impl_->id_mutex, request);

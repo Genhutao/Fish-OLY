@@ -114,6 +114,13 @@ struct ListWorldsRequest {
     std::optional<oly::PrincipalId> created_by;
 };
 
+struct ListWorldOwnersRequest {
+    world::WorldKey world;
+    oly::PrincipalId reader;
+    std::uint32_t limit{world::default_world_owner_list_limit};
+    std::optional<oly::PrincipalId> after_principal;
+};
+
 struct ListWorldRolesRequest {
     world::WorldKey world;
     oly::PrincipalId reader;

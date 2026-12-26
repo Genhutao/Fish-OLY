@@ -45,6 +45,8 @@ public:
         const api::CellWorldRoleListRequest& request) override;
     Result<world::GrantPage> list_world_grants(
         const api::CellWorldGrantListRequest& request) override;
+    Result<world::OwnerPage> list_world_owners(
+        const api::CellWorldOwnerListRequest& request) override;
     api::CellWorldCommandOutcome create_scene(
         const api::CellCreateSceneRequest& request) override;
     api::CellWorldCommandOutcome update_scene(

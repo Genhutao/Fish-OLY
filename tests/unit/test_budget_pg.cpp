@@ -2462,6 +2462,50 @@ TEST_CASE("F4 budget PostgreSQL bounds every page and keyset cursor",
     require_error(harness.store->list_owners(owners_request), "budget.invalid_page",
                   "owner page over max");
 
+    // Governance list validators also reject partial cursors, nil filters and zero limits.
+    ListBudgetRolesRequest invalid_roles;
+    invalid_roles.tenant = ledger.tenant;
+    invalid_roles.actor = ledger.owner;
+    invalid_roles.limit = 0;
+    require_error(harness.store->list_roles(invalid_roles), "budget.invalid_page",
+                  "role page zero");
+    invalid_roles.limit = 2;
+    invalid_roles.after_role_name = "alpha";
+    require_error(harness.store->list_roles(invalid_roles), "budget.invalid_cursor",
+                  "role cursor missing revision");
+    invalid_roles.after_role_name.reset();
+    invalid_roles.after_revision = 1;
+    require_error(harness.store->list_roles(invalid_roles), "budget.invalid_cursor",
+                  "revision cursor missing role");
+    invalid_roles.after_role_name = "alpha";
+    invalid_roles.after_revision = 0;
+    require_error(harness.store->list_roles(invalid_roles), "budget.invalid_cursor",
+                  "zero role revision cursor");
+    invalid_roles.after_revision = 1;
+    invalid_roles.after_role_name = "BadName";
+    require_error(harness.store->list_roles(invalid_roles), "budget.invalid_role",
+                  "invalid role cursor name");
+
+    ListBudgetGrantsRequest invalid_grants;
+    invalid_grants.tenant = ledger.tenant;
+    invalid_grants.actor = ledger.owner;
+    invalid_grants.limit = 0;
+    require_error(harness.store->list_grants(invalid_grants), "budget.invalid_page",
+                  "grant page zero");
+    invalid_grants.limit = 2;
+    invalid_grants.principal = PrincipalId{};
+    require_error(harness.store->list_grants(invalid_grants), "budget.invalid_principal",
+                  "nil principal filter");
+    invalid_grants.principal.reset();
+    invalid_grants.after_grant = BudgetGrantId{};
+    require_error(harness.store->list_grants(invalid_grants), "budget.invalid_cursor",
+                  "nil grant cursor");
+
+    owners_request.limit = 2;
+    owners_request.after_principal = PrincipalId{};
+    require_error(harness.store->list_owners(owners_request), "budget.invalid_cursor",
+                  "nil owner cursor");
+
     // Read faces reject non-nil-required identities before touching rows.
     GetBudgetNodeRequest get_node;
     get_node.tenant = ledger.tenant;

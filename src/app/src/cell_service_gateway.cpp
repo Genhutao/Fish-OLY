@@ -392,6 +392,17 @@ Result<world::GrantPage> CellServiceGateway::list_world_grants(
     return service_->list_world_grants(converted);
 }
 
+Result<world::OwnerPage> CellServiceGateway::list_world_owners(
+    const api::CellWorldOwnerListRequest& request) {
+    if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
+    cell_svc::ListWorldOwnersRequest converted;
+    converted.world = request.world;
+    converted.reader = request.reader;
+    converted.limit = request.limit;
+    converted.after_principal = request.after_principal;
+    return service_->list_world_owners(converted);
+}
+
 api::CellWorldCommandOutcome CellServiceGateway::create_scene(
     const api::CellCreateSceneRequest& request) {
     if (request.command.is_nil()) return cell::NotCommitted{missing_command()};

@@ -402,6 +402,7 @@ public:
     Result<world::WorldPage> list_worlds(const world::WorldListRequest& request) override;
     Result<world::RolePage> list_world_roles(const world::RoleListRequest& request) override;
     Result<world::GrantPage> list_world_grants(const world::GrantListRequest& request) override;
+    Result<world::OwnerPage> list_world_owners(const world::OwnerListRequest& request) override;
 
     // Scene / co-presence store (migration 0018). Control-plane mutations ride
     // world_commit; data-plane writes validate the world partition ACTIVE(epoch)

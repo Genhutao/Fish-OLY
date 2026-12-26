@@ -78,6 +78,8 @@ inline constexpr std::uint32_t default_world_role_list_limit = 64;
 inline constexpr std::uint32_t max_world_role_list_limit = 256;
 inline constexpr std::uint32_t default_world_grant_list_limit = 64;
 inline constexpr std::uint32_t max_world_grant_list_limit = 256;
+inline constexpr std::uint32_t default_world_owner_list_limit = 64;
+inline constexpr std::uint32_t max_world_owner_list_limit = 256;
 
 // Grant lifecycle filter for listing: active = not revoked and not expired at the
 // database clock, expired = not revoked and expires_at <= now, revoked = revoked
@@ -231,6 +233,12 @@ struct GrantView {
     PermissionMask role_permissions{};
     PermissionMask effective_permissions{};
     friend bool operator==(const GrantView&, const GrantView&) = default;
+};
+
+struct OwnerPage {
+    std::vector<OwnerEntry> owners;
+    bool truncated{};
+    friend bool operator==(const OwnerPage&, const OwnerPage&) = default;
 };
 
 struct RolePage {

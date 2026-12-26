@@ -11575,6 +11575,85 @@ Result<world::GrantPage> PostgresCellStore::list_world_grants(
     return page;
 }
 
+Result<world::OwnerPage> PostgresCellStore::list_world_owners(
+    const world::OwnerListRequest& request) {
+    if (request.key.tenant.is_nil() || request.key.world.is_nil() ||
+        request.reader.is_nil() || request.limit == 0 ||
+        request.limit > world::max_world_owner_list_limit ||
+        (request.after_principal && request.after_principal->is_nil())) {
+        return unexpected(err("world.invalid_command", "invalid world owner list request"));
+    }
+
+    auto lease = impl_->acquire();
+    if (!lease) return unexpected(lease.error());
+    auto connected = lease->ensure_connected();
+    if (!connected) return unexpected(connected.error());
+    PgConn& conn = lease->connection();
+    auto begin = begin_transaction(conn, lease->options(), true);
+    if (!begin) {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(begin.error());
+    }
+    const auto fail = [&](Error error) -> Result<world::OwnerPage> {
+        abort_transaction(conn);
+        if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
+        return unexpected(std::move(error));
+    };
+
+    auto schema = require_world_schema(conn);
+    if (!schema) return fail(schema.error());
+    auto now = read_db_wall_ms(conn);
+    if (!now) return fail(now.error());
+    auto permissions = require_world_read_access(
+        conn, request.key, request.reader, UnixMillis{*now});
+    if (!permissions) return fail(permissions.error());
+
+    Params params;
+    params.add_id(request.key.tenant);
+    params.add_id(request.key.world);
+    if (request.after_principal) params.add_id(*request.after_principal);
+    else params.add_null();
+    params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
+    auto rows = exec_params(conn,
+        "SELECT principal_id, granted_by, created_at_ms FROM oly_cell.world_owners "
+        "WHERE tenant_id = $1 AND world_id = $2 "
+        "AND ($3::bytea IS NULL OR principal_id > $3::bytea) "
+        "ORDER BY principal_id LIMIT $4", params);
+    if (!rows) return fail(rows.error());
+
+    const int count = PQntuples(*rows);
+    if (count > static_cast<int>(request.limit) + 1) {
+        return fail(err("cell.storage_corrupt", "world owner page exceeds lookahead"));
+    }
+    world::OwnerPage page;
+    page.truncated = count > static_cast<int>(request.limit);
+    const int take = page.truncated ? static_cast<int>(request.limit) : count;
+    page.owners.reserve(static_cast<std::size_t>(take));
+    for (int i = 0; i < take; ++i) {
+        auto principal = id_at<PrincipalId>(rows->get(), i, 0);
+        auto granted_by = id_at<PrincipalId>(rows->get(), i, 1);
+        auto created = i64_at(rows->get(), i, 2);
+        if (!principal) return fail(principal.error());
+        if (!granted_by) return fail(granted_by.error());
+        if (!created) return fail(created.error());
+        if (principal->is_nil() || granted_by->is_nil() || *created < 0) {
+            return fail(err("cell.storage_corrupt", "invalid world owner row"));
+        }
+        if (!page.owners.empty() && !(page.owners.back().principal < *principal)) {
+            return fail(err("cell.storage_corrupt", "world owner page is not ordered"));
+        }
+        world::OwnerEntry entry;
+        entry.principal = *principal;
+        entry.granted_by = *granted_by;
+        entry.created_at = UnixMillis{*created};
+        page.owners.push_back(entry);
+    }
+    auto finished = finish_read_transaction(conn);
+    if (!finished) return fail(finished.error());
+    return page;
+}
+
 scene::ScenePresenceOutcome PostgresCellStore::enter_scene(const scene::SceneEnterRequest& request) {
     auto key_ok = validate_scene_key(request.key);
     if (!key_ok) return NotCommitted{key_ok.error()};

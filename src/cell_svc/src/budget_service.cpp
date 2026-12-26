@@ -841,6 +841,9 @@ Result<budget::BudgetRolePage> list_budget_roles(const CellServiceOptions& optio
     request.after_role_name = query.after_role_name;
     request.after_revision = query.after_revision;
     request.actor = query.reader;
+    if (auto valid = budget::validate_list_budget_roles_request(request); !valid) {
+        return unexpected(valid.error());
+    }
     return options.budget_store->list_roles(request);
 }
 
@@ -856,6 +859,9 @@ Result<budget::BudgetGrantPage> list_budget_grants(const CellServiceOptions& opt
     request.limit = query.limit;
     request.after_grant = query.after_grant;
     request.actor = query.reader;
+    if (auto valid = budget::validate_list_budget_grants_request(request); !valid) {
+        return unexpected(valid.error());
+    }
     return options.budget_store->list_grants(request);
 }
 
@@ -870,6 +876,9 @@ Result<budget::BudgetOwnerPage> list_budget_owners(const CellServiceOptions& opt
     request.limit = query.limit;
     request.after_principal = query.after_principal;
     request.actor = query.reader;
+    if (auto valid = budget::validate_list_budget_owners_request(request); !valid) {
+        return unexpected(valid.error());
+    }
     return options.budget_store->list_owners(request);
 }
 

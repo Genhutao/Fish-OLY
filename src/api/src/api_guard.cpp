@@ -86,18 +86,46 @@ void ApiAudit::record(AuditEntry e) {
         std::move(entry), std::memory_order_release);
 }
 
+bool valid_audit_decision_name(const std::string_view name) noexcept {
+    return name == "admit" || name == "rate_limited" || name == "table_full" ||
+           name == "anonymous" || name == "unknown_token";
+}
+
 std::vector<std::shared_ptr<const AuditEntry>> ApiAudit::snapshot(const std::size_t limit) const {
-    std::vector<std::shared_ptr<const AuditEntry>> out;
+    ApiAuditQuery request;
+    request.limit = limit;
+    return query(request).entries;
+}
+
+ApiAuditPage ApiAudit::query(const ApiAuditQuery& request) const {
+    ApiAuditPage page;
+    const auto cap = static_cast<std::uint64_t>(slots_.size());
+    if (cap == 0) return page;
+    const auto limit = std::clamp<std::size_t>(request.limit, 1, max_api_audit_page_limit);
     const auto total = seq_.load(std::memory_order_acquire);
-    const auto n = std::min<std::size_t>(limit, std::min<std::size_t>(total, slots_.size()));
-    out.reserve(n);
-    for (std::size_t k = 0; k < n; ++k) {
-        const auto seq = total - k;   // 最新在前
-        auto e = (*slots_[static_cast<std::size_t>(seq - 1) % slots_.size()]).load(
-            std::memory_order_acquire);
-        if (e != nullptr) out.push_back(std::move(e));
+    if (total == 0) return page;
+    const auto oldest = total > cap ? total - cap + 1 : 1;
+    std::uint64_t upper = total;
+    if (request.before_seq.has_value()) {
+        if (*request.before_seq == 0) return page;
+        upper = std::min(*request.before_seq - 1, total);
     }
-    return out;
+    if (upper < oldest) return page;
+    page.entries.reserve(limit + 1);
+    for (std::uint64_t s = upper; s >= oldest; --s) {
+        auto e = (*slots_[static_cast<std::size_t>((s - 1) % cap)]).load(std::memory_order_acquire);
+        if (e == nullptr) continue;   // seq reserved by an in-flight writer not yet stored
+        if (e->seq != s) break;       // slot already overwritten by a newer wrap-around epoch
+        if (request.decision.has_value() && e->decision != *request.decision) continue;
+        if (request.status.has_value() && e->status != *request.status) continue;
+        page.entries.push_back(std::move(e));
+        if (page.entries.size() > limit) {
+            page.entries.resize(limit);
+            page.truncated = true;
+            break;
+        }
+    }
+    return page;
 }
 
 }   // namespace oly::api

@@ -1617,3 +1617,110 @@ TEST_CASE("World PG pages roles and grants with keyset cursors and filters",
     CHECK(require_read_rejected(h.service->list_world_grants(bad_grants), "grants nil reader") ==
           "world.invalid_command");
 }
+
+TEST_CASE("World PG pages owners with keyset cursors", "[integration][cell_pg][world]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL world integration skipped");
+    WorldHarness h{*pg};
+    create_world(h, h.new_command(), "canon-page-owners");
+
+    std::vector<PrincipalId> added;
+    for (int i = 0; i < 5; ++i) {
+        const auto principal = h.new_principal();
+        require_committed(h.service->add_world_owner(
+                              add_owner_request(h, h.owner, h.new_command(), principal)),
+                          "add paged owner");
+        added.push_back(principal);
+    }
+    // A removed owner is not an active owner and must not appear in owner pages.
+    const auto removed = h.new_principal();
+    require_committed(h.service->add_world_owner(
+                          add_owner_request(h, h.owner, h.new_command(), removed)),
+                      "add removed owner");
+    require_committed(h.service->remove_world_owner(
+                          remove_owner_request(h, h.owner, h.new_command(), removed)),
+                      "remove owner");
+    added.push_back(h.owner);
+
+    cs::ListWorldOwnersRequest all_request;
+    all_request.world = h.key;
+    all_request.reader = h.owner;
+    const auto all_page =
+        require_ok(h.service->list_world_owners(all_request), "list all owners");
+    REQUIRE(all_page.owners.size() == 6);
+    CHECK_FALSE(all_page.truncated);
+    for (std::size_t i = 1; i < all_page.owners.size(); ++i) {
+        CHECK(all_page.owners[i - 1].principal < all_page.owners[i].principal);
+        CHECK(all_page.owners[i].granted_by == h.owner);
+        CHECK(all_page.owners[i].created_at.value > 0);
+    }
+
+    // Keyset walk: two exact pages of 3, boundary lookahead and terminal empty page.
+    cs::ListWorldOwnersRequest page_request;
+    page_request.world = h.key;
+    page_request.reader = h.owner;
+    page_request.limit = 3;
+    const auto p1 = require_ok(h.service->list_world_owners(page_request), "owners page one");
+    REQUIRE(p1.owners.size() == 3);
+    CHECK(p1.truncated);
+    CHECK(p1.owners == std::vector<w::OwnerEntry>(all_page.owners.begin(),
+                                                 all_page.owners.begin() + 3));
+    page_request.after_principal = p1.owners.back().principal;
+    const auto p2 = require_ok(h.service->list_world_owners(page_request), "owners page two");
+    REQUIRE(p2.owners.size() == 3);
+    CHECK_FALSE(p2.truncated);
+    CHECK(p2.owners == std::vector<w::OwnerEntry>(all_page.owners.begin() + 3,
+                                                 all_page.owners.end()));
+    page_request.after_principal = p2.owners.back().principal;
+    const auto p3 = require_ok(h.service->list_world_owners(page_request), "owners after end");
+    CHECK(p3.owners.empty());
+    CHECK_FALSE(p3.truncated);
+
+    // Every listed principal is an active owner; removed owner is absent.
+    for (const auto& entry : all_page.owners) {
+        CHECK(std::find(added.begin(), added.end(), entry.principal) != added.end());
+    }
+    for (const auto& principal : added) {
+        CHECK(std::any_of(all_page.owners.begin(), all_page.owners.end(),
+                          [&](const w::OwnerEntry& e) { return e.principal == principal; }));
+    }
+
+    // Read permission suffices; outsider without world read is denied.
+    require_committed(h.service->publish_world_role(
+                          role_request(h, h.owner, h.new_command(), "reader",
+                                       w::perm_read_world, 0)),
+                      "publish reader role");
+    const auto reader = h.new_principal();
+    require_committed(h.service->issue_world_grant(
+                          grant_request(h, h.owner, h.new_command(), reader, "reader", 1)),
+                      "grant reader role");
+    cs::ListWorldOwnersRequest reader_req = all_request;
+    reader_req.reader = reader;
+    CHECK(require_ok(h.service->list_world_owners(reader_req), "reader owners").owners.size() ==
+          6);
+
+    cs::ListWorldOwnersRequest outsider_req = all_request;
+    outsider_req.reader = h.new_principal();
+    CHECK(require_read_rejected(h.service->list_world_owners(outsider_req), "outsider owners") ==
+          "world.permission_denied");
+
+    cs::ListWorldOwnersRequest bad = all_request;
+    bad.limit = 0;
+    CHECK(require_read_rejected(h.service->list_world_owners(bad), "owners limit zero") ==
+          "world.invalid_command");
+    bad.limit = w::max_world_owner_list_limit + 1;
+    CHECK(require_read_rejected(h.service->list_world_owners(bad), "owners limit big") ==
+          "world.invalid_command");
+    bad.limit = w::default_world_owner_list_limit;
+    bad.after_principal = PrincipalId{};
+    CHECK(require_read_rejected(h.service->list_world_owners(bad), "owners nil after") ==
+          "world.invalid_command");
+    bad.after_principal.reset();
+    bad.reader = PrincipalId{};
+    CHECK(require_read_rejected(h.service->list_world_owners(bad), "owners nil reader") ==
+          "world.invalid_command");
+    bad.reader = h.owner;
+    bad.world.world = w::WorldId{};
+    CHECK(require_read_rejected(h.service->list_world_owners(bad), "owners nil world") ==
+          "world.invalid_command");
+}

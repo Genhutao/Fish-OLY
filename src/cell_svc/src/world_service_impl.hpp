@@ -86,6 +86,8 @@ Result<world::RolePage> read_world_roles(cell::PostgresCellStore& store,
                                          const ListWorldRolesRequest& request);
 Result<world::GrantPage> read_world_grants(cell::PostgresCellStore& store,
                                            const ListWorldGrantsRequest& request);
+Result<world::OwnerPage> read_world_owners(cell::PostgresCellStore& store,
+                                           const ListWorldOwnersRequest& request);
 
 // F2 scene control-plane commands ride the world control stream and reuse the
 // shared driver above.

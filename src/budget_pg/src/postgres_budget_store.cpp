@@ -507,13 +507,6 @@ Result<void> require_actor(PrincipalId actor) {
     return {};
 }
 
-Result<void> require_page(std::uint32_t limit, std::uint32_t maximum) {
-    if (limit == 0 || limit > maximum) {
-        return unexpected(err("budget.invalid_page", "page limit is outside 1..maximum"));
-    }
-    return {};
-}
-
 // ── Period/node/reservation loaders (row locks follow the documented order) ─
 
 Result<std::optional<BudgetPeriodView>> load_period(Sql& sql, cell::TenantId tenant,
@@ -1463,15 +1456,6 @@ Result<void> validate_read_scope(cell::TenantId tenant, const std::string& unit,
     return require_actor(actor);
 }
 
-Result<void> validate_governance_page(cell::TenantId tenant, PrincipalId actor,
-                                      std::uint32_t limit, std::uint32_t maximum) {
-    if (auto valid = validate_budget_tenant(tenant); !valid) {
-        return unexpected(valid.error());
-    }
-    if (auto who = require_actor(actor); !who) return unexpected(who.error());
-    return require_page(limit, maximum);
-}
-
 Result<void> validate_owner_mutation(const cell::CommandIdentity& identity,
                                      std::string_view action, cell::TenantId tenant,
                                      PrincipalId principal,
@@ -1506,54 +1490,6 @@ Result<void> validate_remove_owner_request(const RemoveBudgetOwnerRequest& reque
     return validate_owner_mutation(request.identity, budget_action_remove_owner,
                                    request.tenant, request.principal, request.digest,
                                    digest_remove_budget_owner(request));
-}
-
-Result<void> validate_list_roles_request(const ListBudgetRolesRequest& request) {
-    if (auto page = validate_governance_page(request.tenant, request.actor, request.limit,
-                                            max_budget_role_page);
-        !page) {
-        return unexpected(page.error());
-    }
-    if (request.after_role_name.has_value()) {
-        if (!valid_budget_role_name(*request.after_role_name)) {
-            return unexpected(err("budget.invalid_role", "invalid role cursor"));
-        }
-    } else if (request.after_revision.has_value()) {
-        return unexpected(err("budget.invalid_cursor",
-                              "role revision cursor requires a role name"));
-    }
-    if (request.after_revision.has_value() && *request.after_revision == 0) {
-        return unexpected(err("budget.invalid_cursor",
-                              "role revision cursor must be positive"));
-    }
-    return {};
-}
-
-Result<void> validate_list_grants_request(const ListBudgetGrantsRequest& request) {
-    if (auto page = validate_governance_page(request.tenant, request.actor, request.limit,
-                                            max_budget_grant_page);
-        !page) {
-        return unexpected(page.error());
-    }
-    if (request.principal.has_value() && request.principal->is_nil()) {
-        return unexpected(err("budget.invalid_principal", "principal filter must be non-nil"));
-    }
-    if (request.after_grant.has_value() && request.after_grant->is_nil()) {
-        return unexpected(err("budget.invalid_cursor", "grant cursor must be non-nil"));
-    }
-    return {};
-}
-
-Result<void> validate_list_owners_request(const ListBudgetOwnersRequest& request) {
-    if (auto page = validate_governance_page(request.tenant, request.actor, request.limit,
-                                            max_budget_owner_page);
-        !page) {
-        return unexpected(page.error());
-    }
-    if (request.after_principal.has_value() && request.after_principal->is_nil()) {
-        return unexpected(err("budget.invalid_cursor", "owner cursor must be non-nil"));
-    }
-    return {};
 }
 
 Result<void> validate_effective_permissions_request(
@@ -4181,21 +4117,21 @@ Result<budget::BudgetPeriodReport> PostgresBudgetStore::period_report(
 
 Result<budget::BudgetRolePage> PostgresBudgetStore::list_roles(
     const budget::ListBudgetRolesRequest& request) {
-    auto valid = validate_list_roles_request(request);
+    auto valid = budget::validate_list_budget_roles_request(request);
     if (!valid) return unexpected(valid.error());
     return impl_->list_roles(request);
 }
 
 Result<budget::BudgetGrantPage> PostgresBudgetStore::list_grants(
     const budget::ListBudgetGrantsRequest& request) {
-    auto valid = validate_list_grants_request(request);
+    auto valid = budget::validate_list_budget_grants_request(request);
     if (!valid) return unexpected(valid.error());
     return impl_->list_grants(request);
 }
 
 Result<budget::BudgetOwnerPage> PostgresBudgetStore::list_owners(
     const budget::ListBudgetOwnersRequest& request) {
-    auto valid = validate_list_owners_request(request);
+    auto valid = budget::validate_list_budget_owners_request(request);
     if (!valid) return unexpected(valid.error());
     return impl_->list_owners(request);
 }

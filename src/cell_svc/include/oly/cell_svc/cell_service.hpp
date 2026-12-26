@@ -296,6 +296,7 @@ public:
     Result<world::WorldPage> list_worlds(const ListWorldsRequest& request);
     Result<world::RolePage> list_world_roles(const ListWorldRolesRequest& request);
     Result<world::GrantPage> list_world_grants(const ListWorldGrantsRequest& request);
+    Result<world::OwnerPage> list_world_owners(const ListWorldOwnersRequest& request);
 
     // F2 scene / co-presence operations. Control-plane mutations ride the world
     // control stream and retain F1 identity/receipt/UnknownCommit semantics. Data-plane
