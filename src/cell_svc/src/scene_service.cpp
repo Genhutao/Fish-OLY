@@ -547,28 +547,54 @@ Result<scene::ScenePage> read_scenes(cell::PostgresCellStore& store,
     return store.list_scenes(store_request);
 }
 
-Result<std::vector<scene::SceneParticipantView>> read_scene_participants(
-    cell::PostgresCellStore& store, const SceneReadRequest& request) {
-    if (!valid_scene_key(request.key) || request.reader.is_nil()) {
-        return unexpected(err("cell.invalid_command", "invalid scene read scope"));
+Result<scene::SceneParticipantPage> read_scene_participants(
+    cell::PostgresCellStore& store, const SceneParticipantListRequest& request) {
+    if (!valid_scene_key(request.key) || request.reader.is_nil() ||
+        request.limit == 0 || request.limit > scene::max_scene_member_list_limit ||
+        (request.after_principal && request.after_principal->is_nil())) {
+        return unexpected(
+            err("cell.invalid_command", "invalid scene participant list request"));
     }
-    return store.list_scene_participants(request.key, request.reader);
+    scene::SceneParticipantListRequest store_request;
+    store_request.key = request.key;
+    store_request.reader = request.reader;
+    store_request.limit = request.limit;
+    store_request.after_principal = request.after_principal;
+    return store.list_scene_participants(store_request);
 }
 
-Result<std::vector<scene::ScenePresenceView>> read_scene_presence(
-    cell::PostgresCellStore& store, const SceneReadRequest& request) {
-    if (!valid_scene_key(request.key) || request.reader.is_nil()) {
-        return unexpected(err("cell.invalid_command", "invalid scene read scope"));
+Result<scene::ScenePresencePage> read_scene_presence(
+    cell::PostgresCellStore& store, const ScenePresenceListRequest& request) {
+    if (!valid_scene_key(request.key) || request.reader.is_nil() ||
+        request.limit == 0 || request.limit > scene::max_scene_member_list_limit ||
+        (request.after_principal && request.after_principal->is_nil())) {
+        return unexpected(err("cell.invalid_command", "invalid scene presence list request"));
     }
-    return store.list_scene_presence(request.key, request.reader);
+    scene::ScenePresenceListRequest store_request;
+    store_request.key = request.key;
+    store_request.reader = request.reader;
+    store_request.limit = request.limit;
+    store_request.after_principal = request.after_principal;
+    return store.list_scene_presence(store_request);
 }
 
-Result<std::vector<scene::SceneVisitorGrantView>> read_scene_visitors(
-    cell::PostgresCellStore& store, const SceneReadRequest& request) {
-    if (!valid_scene_key(request.key) || request.reader.is_nil()) {
-        return unexpected(err("cell.invalid_command", "invalid scene read scope"));
+Result<scene::SceneVisitorPage> read_scene_visitors(
+    cell::PostgresCellStore& store, const SceneVisitorListRequest& request) {
+    if (!valid_scene_key(request.key) || request.reader.is_nil() ||
+        request.limit == 0 || request.limit > scene::max_scene_member_list_limit ||
+        !scene::valid_scene_visitor_state(request.state) ||
+        (request.after_grant && request.after_grant->is_nil()) ||
+        (request.principal && request.principal->is_nil())) {
+        return unexpected(err("cell.invalid_command", "invalid scene visitor list request"));
     }
-    return store.list_scene_visitors(request.key, request.reader);
+    scene::SceneVisitorListRequest store_request;
+    store_request.key = request.key;
+    store_request.reader = request.reader;
+    store_request.limit = request.limit;
+    store_request.after_grant = request.after_grant;
+    store_request.state = request.state;
+    store_request.principal = request.principal;
+    return store.list_scene_visitors(store_request);
 }
 
 Result<scene::SceneMessagePage> read_scene_messages(cell::PostgresCellStore& store,

@@ -73,6 +73,23 @@ inline constexpr std::size_t max_world_canon_bytes = 4 * 1024 * 1024;
 // full WorldView by id when they need those fields.
 inline constexpr std::uint32_t default_world_list_limit = 64;
 inline constexpr std::uint32_t max_world_list_limit = 256;
+// Bounded keyset pages for world roles (by role name) and grants (by grant id).
+inline constexpr std::uint32_t default_world_role_list_limit = 64;
+inline constexpr std::uint32_t max_world_role_list_limit = 256;
+inline constexpr std::uint32_t default_world_grant_list_limit = 64;
+inline constexpr std::uint32_t max_world_grant_list_limit = 256;
+
+// Grant lifecycle filter for listing: active = not revoked and not expired at the
+// database clock, expired = not revoked and expires_at <= now, revoked = revoked
+// (regardless of expiry), all = every grant including revoked rows.
+enum class GrantState : std::uint8_t { active = 1, expired = 2, revoked = 3, all = 4 };
+const char* grant_state_name(GrantState state) noexcept;
+std::optional<GrantState> grant_state_from_name(std::string_view name) noexcept;
+inline constexpr bool valid_grant_state(GrantState state) noexcept {
+    const auto raw = static_cast<std::uint8_t>(state);
+    return raw >= static_cast<std::uint8_t>(GrantState::active) &&
+           raw <= static_cast<std::uint8_t>(GrantState::all);
+}
 
 // 小写 ASCII 字母开头，其余为 [a-z0-9_.-]，长度 1..64；"owner" 保留（owner 隐式全权）。
 bool valid_role_name(std::string_view name) noexcept;
@@ -214,6 +231,18 @@ struct GrantView {
     PermissionMask role_permissions{};
     PermissionMask effective_permissions{};
     friend bool operator==(const GrantView&, const GrantView&) = default;
+};
+
+struct RolePage {
+    std::vector<RoleView> roles;
+    bool truncated{};
+    friend bool operator==(const RolePage&, const RolePage&) = default;
+};
+
+struct GrantPage {
+    std::vector<GrantView> grants;
+    bool truncated{};
+    friend bool operator==(const GrantPage&, const GrantPage&) = default;
 };
 
 } // namespace oly::world

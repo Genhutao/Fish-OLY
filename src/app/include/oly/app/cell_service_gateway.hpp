@@ -41,10 +41,10 @@ public:
         const api::CellSetWorldLifecycleRequest& request) override;
     Result<world::WorldView> get_world(const api::CellWorldReadRequest& request) override;
     Result<world::WorldPage> list_worlds(const api::CellWorldListRequest& request) override;
-    Result<std::vector<world::RoleView>> list_world_roles(
-        const api::CellWorldReadRequest& request) override;
-    Result<std::vector<world::GrantView>> list_world_grants(
-        const api::CellWorldReadRequest& request) override;
+    Result<world::RolePage> list_world_roles(
+        const api::CellWorldRoleListRequest& request) override;
+    Result<world::GrantPage> list_world_grants(
+        const api::CellWorldGrantListRequest& request) override;
     api::CellWorldCommandOutcome create_scene(
         const api::CellCreateSceneRequest& request) override;
     api::CellWorldCommandOutcome update_scene(
@@ -65,12 +65,12 @@ public:
     Result<scene::SceneView> get_scene(const api::CellSceneReadRequest& request) override;
     Result<scene::ScenePage> list_scenes(
         const api::CellSceneListRequest& request) override;
-    Result<std::vector<scene::SceneParticipantView>> list_scene_participants(
-        const api::CellSceneReadRequest& request) override;
-    Result<std::vector<scene::ScenePresenceView>> list_scene_presence(
-        const api::CellSceneReadRequest& request) override;
-    Result<std::vector<scene::SceneVisitorGrantView>> list_scene_visitors(
-        const api::CellSceneReadRequest& request) override;
+    Result<scene::SceneParticipantPage> list_scene_participants(
+        const api::CellSceneParticipantListRequest& request) override;
+    Result<scene::ScenePresencePage> list_scene_presence(
+        const api::CellScenePresenceListRequest& request) override;
+    Result<scene::SceneVisitorPage> list_scene_visitors(
+        const api::CellSceneVisitorListRequest& request) override;
     Result<scene::SceneMessagePage> list_scene_messages(
         const api::CellSceneMessageReadRequest& request) override;
     scene::SceneModerationOutcome moderate_scene_message(

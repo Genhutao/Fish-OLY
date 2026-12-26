@@ -171,6 +171,24 @@ struct WorldListRequest {
     std::optional<PrincipalId> created_by;
 };
 
+struct RoleListRequest {
+    WorldKey key;
+    PrincipalId reader;
+    std::uint32_t limit{default_world_role_list_limit};
+    std::optional<std::string> after_role;
+};
+
+struct GrantListRequest {
+    WorldKey key;
+    PrincipalId reader;
+    std::uint32_t limit{default_world_grant_list_limit};
+    std::optional<GrantId> after_grant;
+    // Filters are applied before the grant_id keyset walk and row limit.
+    GrantState state{GrantState::all};
+    std::optional<PrincipalId> principal;
+    std::optional<std::string> role_name;
+};
+
 // Blocking port: invoke from the bounded Cell IO domain, never on a reactor loop.
 class WorldStore {
 public:
@@ -192,10 +210,10 @@ public:
     // Permission-filtered keyset list: only worlds where reader currently has
     // perm_read_world are returned (unreadable worlds are omitted, never errored).
     virtual Result<WorldPage> list_worlds(const WorldListRequest& request) = 0;
-    virtual Result<std::vector<RoleView>> list_world_roles(const WorldKey& key,
-                                                            PrincipalId reader) = 0;
-    virtual Result<std::vector<GrantView>> list_world_grants(const WorldKey& key,
-                                                             PrincipalId reader) = 0;
+    // Role pages expose each role's latest revision in role-name order; grant pages
+    // include revoked rows when state=all and never mask expired effective permissions.
+    virtual Result<RolePage> list_world_roles(const RoleListRequest& request) = 0;
+    virtual Result<GrantPage> list_world_grants(const GrantListRequest& request) = 0;
 };
 
 } // namespace oly::world

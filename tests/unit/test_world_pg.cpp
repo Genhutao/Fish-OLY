@@ -202,8 +202,8 @@ std::string require_read_rejected(const Result<T>& result, const char* what) {
     return result.error().code;
 }
 
-const w::GrantView* find_grant(const std::vector<w::GrantView>& grants, w::GrantId id) {
-    for (const auto& view : grants) {
+const w::GrantView* find_grant(const w::GrantPage& page, w::GrantId id) {
+    for (const auto& view : page.grants) {
         if (view.grant.id == id) return &view;
     }
     return nullptr;
@@ -314,19 +314,19 @@ TEST_CASE("World PG creates atomically and replays genesis idempotently",
 
     CHECK(require_read_rejected(h.service->get_world(cs::WorldReadRequest{h.key, member}),
                                 "get_world non-member") == "world.permission_denied");
-    CHECK(require_read_rejected(h.service->list_world_roles(cs::WorldReadRequest{h.key, member}),
+    CHECK(require_read_rejected(h.service->list_world_roles(cs::ListWorldRolesRequest{h.key, member}),
                                 "list roles non-member") == "world.permission_denied");
-    CHECK(require_read_rejected(h.service->list_world_grants(cs::WorldReadRequest{h.key, member}),
+    CHECK(require_read_rejected(h.service->list_world_grants(cs::ListWorldGrantsRequest{h.key, member}),
                                 "list grants non-member") == "world.permission_denied");
 
     const w::WorldKey missing_key{h.control.tenant, pg->next_id<w::WorldId>()};
     CHECK(require_read_rejected(h.service->get_world(cs::WorldReadRequest{missing_key, h.owner}),
                                 "get_world missing") == "world.not_found");
     CHECK(require_read_rejected(
-              h.service->list_world_roles(cs::WorldReadRequest{missing_key, h.owner}),
+              h.service->list_world_roles(cs::ListWorldRolesRequest{missing_key, h.owner}),
               "list roles missing") == "world.not_found");
     CHECK(require_read_rejected(
-              h.service->list_world_grants(cs::WorldReadRequest{missing_key, h.owner}),
+              h.service->list_world_grants(cs::ListWorldGrantsRequest{missing_key, h.owner}),
               "list grants missing") == "world.not_found");
 
     cell_pg::Args world_args;
@@ -409,15 +409,15 @@ TEST_CASE("World PG role revisions are immutable and existing grants stay pinned
     world_pg::require_evidence(published_v1.evidence);
     CHECK(world_pg::terminal_receipt_count(pg->conn, h.control, role_v1_cmd) == 1);
 
-    const auto roles_one = require_ok(h.service->list_world_roles(cs::WorldReadRequest{h.key, h.owner}),
+    const auto roles_one = require_ok(h.service->list_world_roles(cs::ListWorldRolesRequest{h.key, h.owner}),
                                      "list roles v1");
-    REQUIRE(roles_one.size() == 1);
-    CHECK(roles_one[0].policy.name == "editor");
-    CHECK(roles_one[0].policy.revision == 1u);
-    CHECK(roles_one[0].policy.permissions == (w::perm_read_world | w::perm_manage_members));
-    CHECK(roles_one[0].policy.max_delegation_depth == 2);
-    CHECK(roles_one[0].created_by == h.owner);
-    CHECK(roles_one[0].created_at.value > 0);
+    REQUIRE(roles_one.roles.size() == 1);
+    CHECK(roles_one.roles[0].policy.name == "editor");
+    CHECK(roles_one.roles[0].policy.revision == 1u);
+    CHECK(roles_one.roles[0].policy.permissions == (w::perm_read_world | w::perm_manage_members));
+    CHECK(roles_one.roles[0].policy.max_delegation_depth == 2);
+    CHECK(roles_one.roles[0].created_by == h.owner);
+    CHECK(roles_one.roles[0].created_at.value > 0);
 
     const auto member_a = h.new_principal();
     const auto grant_a_cmd = h.new_command();
@@ -442,13 +442,13 @@ TEST_CASE("World PG role revisions are immutable and existing grants stay pinned
     CHECK(published_v2.effect.role_revision == 2u);
     CHECK(published_v2.version.head.value == 4);
 
-    const auto roles_two = require_ok(h.service->list_world_roles(cs::WorldReadRequest{h.key, h.owner}),
+    const auto roles_two = require_ok(h.service->list_world_roles(cs::ListWorldRolesRequest{h.key, h.owner}),
                                      "list roles v2");
-    REQUIRE(roles_two.size() == 1);
-    CHECK(roles_two[0].policy.name == "editor");
-    CHECK(roles_two[0].policy.revision == 2u);
-    CHECK(roles_two[0].policy.permissions == (w::perm_read_world | w::perm_manage_roles));
-    CHECK(roles_two[0].policy.max_delegation_depth == 1);
+    REQUIRE(roles_two.roles.size() == 1);
+    CHECK(roles_two.roles[0].policy.name == "editor");
+    CHECK(roles_two.roles[0].policy.revision == 2u);
+    CHECK(roles_two.roles[0].policy.permissions == (w::perm_read_world | w::perm_manage_roles));
+    CHECK(roles_two.roles[0].policy.max_delegation_depth == 1);
     cell_pg::Args role_count_args;
     role_count_args.id(h.control.tenant);
     role_count_args.id(h.key.world);
@@ -457,7 +457,7 @@ TEST_CASE("World PG role revisions are immutable and existing grants stay pinned
         "AND role_name = 'editor'", role_count_args) == 2);
 
     const auto grants_after_v2 = require_ok(
-        h.service->list_world_grants(cs::WorldReadRequest{h.key, h.owner}), "list grants v2");
+        h.service->list_world_grants(cs::ListWorldGrantsRequest{h.key, h.owner}), "list grants v2");
     const auto* pinned = find_grant(grants_after_v2, grant_a_id);
     REQUIRE(pinned != nullptr);
     CHECK(pinned->grant.role_revision == 1u);
@@ -472,7 +472,7 @@ TEST_CASE("World PG role revisions are immutable and existing grants stay pinned
     CHECK(granted_b.effect.role_revision == 2u);
     const auto grant_b_id = granted_b.effect.grant_id;
     const auto grants_after_b = require_ok(
-        h.service->list_world_grants(cs::WorldReadRequest{h.key, h.owner}), "list grants with B");
+        h.service->list_world_grants(cs::ListWorldGrantsRequest{h.key, h.owner}), "list grants with B");
     const auto* current = find_grant(grants_after_b, grant_b_id);
     REQUIRE(current != nullptr);
     CHECK(current->grant.role_revision == 2u);
@@ -547,7 +547,7 @@ TEST_CASE("World PG grants enforce delegation bounds expiry and recursive revoca
     CHECK(granted_a.effect.remaining_delegation == 1);
     const auto grant_a_id = granted_a.effect.grant_id;
 
-    const auto grants_a = require_ok(h.service->list_world_grants(cs::WorldReadRequest{h.key, h.owner}),
+    const auto grants_a = require_ok(h.service->list_world_grants(cs::ListWorldGrantsRequest{h.key, h.owner}),
                                      "list grants A");
     const auto* view_a = find_grant(grants_a, grant_a_id);
     REQUIRE(view_a != nullptr);
@@ -610,7 +610,7 @@ TEST_CASE("World PG grants enforce delegation bounds expiry and recursive revoca
     const auto grant_d_id = granted_d.effect.grant_id;
 
     const auto grants_with_d = require_ok(
-        h.service->list_world_grants(cs::WorldReadRequest{h.key, h.owner}), "list grants D");
+        h.service->list_world_grants(cs::ListWorldGrantsRequest{h.key, h.owner}), "list grants D");
     const auto* view_d = find_grant(grants_with_d, grant_d_id);
     REQUIRE(view_d != nullptr);
     CHECK(view_d->grant.expires_at == std::optional<cell::UnixMillis>{cell::UnixMillis{future_ms}});
@@ -634,7 +634,7 @@ TEST_CASE("World PG grants enforce delegation bounds expiry and recursive revoca
     CHECK(granted_e.effect.remaining_delegation == 0);
     const auto grant_e_id = granted_e.effect.grant_id;
     const auto grants_with_e = require_ok(
-        h.service->list_world_grants(cs::WorldReadRequest{h.key, h.owner}), "list grants E");
+        h.service->list_world_grants(cs::ListWorldGrantsRequest{h.key, h.owner}), "list grants E");
     const auto* view_e = find_grant(grants_with_e, grant_e_id);
     REQUIRE(view_e != nullptr);
     CHECK(view_e->grant.expires_at ==
@@ -654,15 +654,21 @@ TEST_CASE("World PG grants enforce delegation bounds expiry and recursive revoca
                                 "get_world revoked A") == "world.permission_denied");
     CHECK(require_read_rejected(h.service->get_world(cs::WorldReadRequest{h.key, member_b}),
                                 "get_world revoked B") == "world.permission_denied");
-    CHECK(require_read_rejected(h.service->list_world_grants(cs::WorldReadRequest{h.key, member_a}),
+    CHECK(require_read_rejected(h.service->list_world_grants(cs::ListWorldGrantsRequest{h.key, member_a}),
                                 "list grants revoked A") == "world.permission_denied");
     require_acl_zero_or_missing(pg->conn, h.control, member_a);
     require_acl_zero_or_missing(pg->conn, h.control, member_b);
 
     const auto grants_after_revoke = require_ok(
-        h.service->list_world_grants(cs::WorldReadRequest{h.key, h.owner}), "list after revoke");
-    CHECK(find_grant(grants_after_revoke, grant_a_id) == nullptr);
-    CHECK(find_grant(grants_after_revoke, grant_b_id) == nullptr);
+        h.service->list_world_grants(cs::ListWorldGrantsRequest{h.key, h.owner}), "list after revoke");
+    const auto* revoked_a = find_grant(grants_after_revoke, grant_a_id);
+    const auto* revoked_b = find_grant(grants_after_revoke, grant_b_id);
+    REQUIRE(revoked_a != nullptr);
+    REQUIRE(revoked_b != nullptr);
+    CHECK(revoked_a->grant.revoked_at.has_value());
+    CHECK(revoked_b->grant.revoked_at.has_value());
+    CHECK(revoked_a->effective_permissions == 0);
+    CHECK(revoked_b->effective_permissions == 0);
     CHECK(find_grant(grants_after_revoke, grant_d_id) != nullptr);
     CHECK(find_grant(grants_after_revoke, grant_e_id) != nullptr);
 
@@ -902,10 +908,10 @@ TEST_CASE("World PG lifecycle gates mutations and archived worlds stay readable"
     CHECK(frozen_member_view.reader_permissions ==
           (w::perm_read_world | w::perm_manage_members));
     CHECK(frozen_member_view.world.lifecycle == cell::Lifecycle::frozen);
-    CHECK(require_ok(h.service->list_world_roles(cs::WorldReadRequest{h.key, member}),
-                     "list roles frozen").size() == 1);
-    CHECK(require_ok(h.service->list_world_grants(cs::WorldReadRequest{h.key, member}),
-                     "list grants frozen").size() == 1);
+    CHECK(require_ok(h.service->list_world_roles(cs::ListWorldRolesRequest{h.key, member}),
+                     "list roles frozen").roles.size() == 1);
+    CHECK(require_ok(h.service->list_world_grants(cs::ListWorldGrantsRequest{h.key, member}),
+                     "list grants frozen").grants.size() == 1);
 
     const auto unfreeze_cmd = h.new_command();
     const auto active = require_committed(h.service->set_world_lifecycle(
@@ -928,10 +934,10 @@ TEST_CASE("World PG lifecycle gates mutations and archived worlds stay readable"
     CHECK(archived_owner.world.lifecycle == cell::Lifecycle::archived);
     CHECK(require_ok(h.service->get_world(cs::WorldReadRequest{h.key, member}),
                      "get_world archived member").world.lifecycle == cell::Lifecycle::archived);
-    CHECK(require_ok(h.service->list_world_roles(cs::WorldReadRequest{h.key, h.owner}),
-                     "list roles archived").size() == 2);
-    CHECK(require_ok(h.service->list_world_grants(cs::WorldReadRequest{h.key, h.owner}),
-                     "list grants archived").size() == 1);
+    CHECK(require_ok(h.service->list_world_roles(cs::ListWorldRolesRequest{h.key, h.owner}),
+                     "list roles archived").roles.size() == 2);
+    CHECK(require_ok(h.service->list_world_grants(cs::ListWorldGrantsRequest{h.key, h.owner}),
+                     "list grants archived").grants.size() == 1);
 
     CHECK(lifecycle_denied_code(require_rejected(h.service->publish_world_role(
               role_request(h, h.owner, h.new_command(), "third", w::perm_read_world, 0)),
@@ -980,9 +986,9 @@ TEST_CASE("World PG read lists require permission and commands replay without du
     create_world(h, h.new_command());
 
     const auto outsider = h.new_principal();
-    CHECK(require_read_rejected(h.service->list_world_roles(cs::WorldReadRequest{h.key, outsider}),
+    CHECK(require_read_rejected(h.service->list_world_roles(cs::ListWorldRolesRequest{h.key, outsider}),
                                 "list roles outsider") == "world.permission_denied");
-    CHECK(require_read_rejected(h.service->list_world_grants(cs::WorldReadRequest{h.key, outsider}),
+    CHECK(require_read_rejected(h.service->list_world_grants(cs::ListWorldGrantsRequest{h.key, outsider}),
                                 "list grants outsider") == "world.permission_denied");
 
     const auto zeta_cmd = h.new_command();
@@ -993,19 +999,19 @@ TEST_CASE("World PG read lists require permission and commands replay without du
                                   w::perm_read_world | w::perm_manage_members, 1);
     const auto published_alpha = require_committed(h.service->publish_world_role(alpha_req),
                                                    "publish alpha");
-    auto roles = require_ok(h.service->list_world_roles(cs::WorldReadRequest{h.key, h.owner}),
+    auto roles = require_ok(h.service->list_world_roles(cs::ListWorldRolesRequest{h.key, h.owner}),
                             "list roles ordered");
-    REQUIRE(roles.size() == 2);
-    CHECK(roles[0].policy.name == "alpha");
-    CHECK(roles[1].policy.name == "zeta");
-    CHECK(roles[0].policy.revision == 1u);
-    CHECK(roles[0].policy.permissions == (w::perm_read_world | w::perm_manage_members));
-    CHECK(roles[0].policy.max_delegation_depth == 1);
-    CHECK(roles[0].created_by == h.owner);
-    CHECK(roles[0].created_at.value > 0);
-    CHECK(roles[1].policy.permissions == w::perm_read_world);
-    CHECK(roles[1].policy.max_delegation_depth == 0);
-    CHECK(roles[1].created_by == h.owner);
+    REQUIRE(roles.roles.size() == 2);
+    CHECK(roles.roles[0].policy.name == "alpha");
+    CHECK(roles.roles[1].policy.name == "zeta");
+    CHECK(roles.roles[0].policy.revision == 1u);
+    CHECK(roles.roles[0].policy.permissions == (w::perm_read_world | w::perm_manage_members));
+    CHECK(roles.roles[0].policy.max_delegation_depth == 1);
+    CHECK(roles.roles[0].created_by == h.owner);
+    CHECK(roles.roles[0].created_at.value > 0);
+    CHECK(roles.roles[1].policy.permissions == w::perm_read_world);
+    CHECK(roles.roles[1].policy.max_delegation_depth == 0);
+    CHECK(roles.roles[1].created_by == h.owner);
 
     const auto member_a = h.new_principal();
     const auto member_b = h.new_principal();
@@ -1020,10 +1026,10 @@ TEST_CASE("World PG read lists require permission and commands replay without du
                                              "grant zeta B");
     const auto grant_b_id = granted_b.effect.grant_id;
 
-    auto first_grants = require_ok(h.service->list_world_grants(cs::WorldReadRequest{h.key, h.owner}),
+    auto first_grants = require_ok(h.service->list_world_grants(cs::ListWorldGrantsRequest{h.key, h.owner}),
                                    "list grants first");
-    REQUIRE(first_grants.size() == 2);
-    CHECK(first_grants[0].grant.id < first_grants[1].grant.id);
+    REQUIRE(first_grants.grants.size() == 2);
+    CHECK(first_grants.grants[0].grant.id < first_grants.grants[1].grant.id);
     const auto* view_a = find_grant(first_grants, grant_a_id);
     REQUIRE(view_a != nullptr);
     CHECK(view_a->grant.principal == member_a);
@@ -1047,12 +1053,12 @@ TEST_CASE("World PG read lists require permission and commands replay without du
     CHECK(view_b->grant.remaining_delegation == 0);
 
     const auto second_grants = require_ok(
-        h.service->list_world_grants(cs::WorldReadRequest{h.key, h.owner}), "list grants second");
+        h.service->list_world_grants(cs::ListWorldGrantsRequest{h.key, h.owner}), "list grants second");
     CHECK(second_grants == first_grants);
-    CHECK(require_ok(h.service->list_world_roles(cs::WorldReadRequest{h.key, member_a}),
-                     "list roles member A").size() == 2);
-    CHECK(require_ok(h.service->list_world_grants(cs::WorldReadRequest{h.key, member_b}),
-                     "list grants member B").size() == 2);
+    CHECK(require_ok(h.service->list_world_roles(cs::ListWorldRolesRequest{h.key, member_a}),
+                     "list roles member A").roles.size() == 2);
+    CHECK(require_ok(h.service->list_world_grants(cs::ListWorldGrantsRequest{h.key, member_b}),
+                     "list grants member B").grants.size() == 2);
 
     const auto replay_alpha = require_committed(h.service->publish_world_role(alpha_req),
                                                 "replay alpha");
@@ -1392,5 +1398,222 @@ TEST_CASE("World PG lists readable worlds with bounded keyset pagination",
     invalid.after_world.reset();
     invalid.created_by = PrincipalId{};
     CHECK(require_read_rejected(h.service->list_worlds(invalid), "list nil creator") ==
+          "world.invalid_command");
+}
+
+TEST_CASE("World PG pages roles and grants with keyset cursors and filters",
+          "[integration][cell_pg][world]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL world integration skipped");
+    WorldHarness h{*pg};
+    create_world(h, h.new_command(), "canon-page-grants");
+
+    const auto publish = [&](std::string name, w::PermissionMask permissions) {
+        require_committed(
+            h.service->publish_world_role(
+                role_request(h, h.owner, h.new_command(), std::move(name), permissions, 0)),
+            "publish paged role");
+    };
+    publish("alpha", w::perm_read_world);
+    publish("beta", w::perm_read_world | w::perm_manage_members);
+    publish("gamma", w::perm_read_world | w::perm_create_scene);
+
+    cs::ListWorldRolesRequest roles_request;
+    roles_request.world = h.key;
+    roles_request.reader = h.owner;
+    auto roles_page = require_ok(h.service->list_world_roles(roles_request), "list all roles");
+    REQUIRE(roles_page.roles.size() == 3);
+    CHECK(roles_page.roles[0].policy.name == "alpha");
+    CHECK(roles_page.roles[1].policy.name == "beta");
+    CHECK(roles_page.roles[2].policy.name == "gamma");
+    CHECK_FALSE(roles_page.truncated);
+    CHECK(roles_page.roles[1].policy.permissions ==
+          (w::perm_read_world | w::perm_manage_members));
+    CHECK(roles_page.roles[2].created_by == h.owner);
+
+    roles_request.limit = 2;
+    roles_page = require_ok(h.service->list_world_roles(roles_request), "roles page one");
+    REQUIRE(roles_page.roles.size() == 2);
+    CHECK(roles_page.roles[0].policy.name == "alpha");
+    CHECK(roles_page.roles[1].policy.name == "beta");
+    CHECK(roles_page.truncated);
+    roles_request.after_role = "beta";
+    roles_page = require_ok(h.service->list_world_roles(roles_request), "roles page two");
+    REQUIRE(roles_page.roles.size() == 1);
+    CHECK(roles_page.roles[0].policy.name == "gamma");
+    CHECK_FALSE(roles_page.truncated);
+    roles_request.after_role = "gamma";
+    roles_page = require_ok(h.service->list_world_roles(roles_request), "roles after end");
+    CHECK(roles_page.roles.empty());
+    CHECK_FALSE(roles_page.truncated);
+    roles_request.after_role = "aardvark";
+    roles_page = require_ok(h.service->list_world_roles(roles_request), "roles restart");
+    REQUIRE(roles_page.roles.size() == 2);
+    CHECK(roles_page.roles[0].policy.name == "alpha");
+    CHECK(roles_page.truncated);
+
+    const auto p1 = h.new_principal();
+    const auto p2 = h.new_principal();
+    const auto grant1 = require_committed(
+        h.service->issue_world_grant(
+            grant_request(h, h.owner, h.new_command(), p1, "alpha")),
+        "grant 1").effect.grant_id;
+    const auto grant2 = require_committed(
+        h.service->issue_world_grant(
+            grant_request(h, h.owner, h.new_command(), p2, "beta")),
+        "grant 2").effect.grant_id;
+    const auto expiry = world_pg::wall_now(pg->conn) + 1'500;
+    const auto grant3 = require_committed(
+        h.service->issue_world_grant(
+            grant_request(h, h.owner, h.new_command(), p1, "gamma", 0, 0,
+                          cell::UnixMillis{expiry})),
+        "grant 3").effect.grant_id;
+
+    const auto sorted_ids = [](std::vector<w::GrantId> ids) {
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    };
+    const auto page_ids = [](const w::GrantPage& page) {
+        std::vector<w::GrantId> ids;
+        for (const auto& view : page.grants) ids.push_back(view.grant.id);
+        return ids;
+    };
+    cs::ListWorldGrantsRequest grants_request;
+    grants_request.world = h.key;
+    grants_request.reader = h.owner;
+    auto grants_page = require_ok(h.service->list_world_grants(grants_request), "list grants");
+    CHECK(page_ids(grants_page) == sorted_ids({grant1, grant2, grant3}));
+    CHECK_FALSE(grants_page.truncated);
+
+    cell_pg::sql(pg->conn, "SELECT pg_sleep(1.7)");
+
+    grants_request.limit = 2;
+    grants_request.state = w::GrantState::active;
+    grants_page = require_ok(h.service->list_world_grants(grants_request), "active grants");
+    CHECK(page_ids(grants_page) == sorted_ids({grant1, grant2}));
+    CHECK_FALSE(grants_page.truncated);
+    grants_request.state = w::GrantState::expired;
+    grants_page = require_ok(h.service->list_world_grants(grants_request), "expired grants");
+    REQUIRE(grants_page.grants.size() == 1);
+    CHECK(grants_page.grants[0].grant.id == grant3);
+    CHECK(grants_page.grants[0].effective_permissions == 0);
+    CHECK_FALSE(grants_page.truncated);
+    grants_request.state = w::GrantState::revoked;
+    grants_page = require_ok(h.service->list_world_grants(grants_request), "no revoked grants");
+    CHECK(grants_page.grants.empty());
+
+    require_committed(h.service->revoke_world_grant(
+                          revoke_request(h, h.owner, h.new_command(), grant1)),
+                      "revoke grant 1");
+    grants_request.limit = w::default_world_grant_list_limit;
+    grants_request.state = w::GrantState::revoked;
+    grants_page = require_ok(h.service->list_world_grants(grants_request), "revoked grants");
+    REQUIRE(grants_page.grants.size() == 1);
+    CHECK(grants_page.grants[0].grant.id == grant1);
+    CHECK(grants_page.grants[0].grant.revoked_at.has_value());
+    CHECK(grants_page.grants[0].effective_permissions == 0);
+    grants_request.state = w::GrantState::active;
+    grants_page = require_ok(h.service->list_world_grants(grants_request), "active after revoke");
+    CHECK(page_ids(grants_page) == sorted_ids({grant2}));
+    grants_request.state = w::GrantState::all;
+    grants_page = require_ok(h.service->list_world_grants(grants_request), "all after revoke");
+    CHECK(page_ids(grants_page) == sorted_ids({grant1, grant2, grant3}));
+
+    grants_request.principal = p1;
+    grants_page = require_ok(h.service->list_world_grants(grants_request), "principal grants");
+    CHECK(page_ids(grants_page) == sorted_ids({grant1, grant3}));
+    grants_request.role_name = "gamma";
+    grants_page = require_ok(h.service->list_world_grants(grants_request), "principal+role");
+    REQUIRE(grants_page.grants.size() == 1);
+    CHECK(grants_page.grants[0].grant.id == grant3);
+    grants_request.role_name = "beta";
+    grants_page = require_ok(h.service->list_world_grants(grants_request), "principal+no match");
+    CHECK(grants_page.grants.empty());
+
+    grants_request.role_name.reset();
+    const auto filtered = sorted_ids({grant1, grant3});
+    grants_request.limit = 1;
+    grants_page = require_ok(h.service->list_world_grants(grants_request), "filtered page one");
+    REQUIRE(grants_page.grants.size() == 1);
+    CHECK(grants_page.grants[0].grant.id == filtered[0]);
+    CHECK(grants_page.truncated);
+    grants_request.after_grant = filtered[0];
+    grants_page = require_ok(h.service->list_world_grants(grants_request), "filtered page two");
+    REQUIRE(grants_page.grants.size() == 1);
+    CHECK(grants_page.grants[0].grant.id == filtered[1]);
+    CHECK_FALSE(grants_page.truncated);
+    grants_request.after_grant = filtered[1];
+    grants_page = require_ok(h.service->list_world_grants(grants_request), "filtered after end");
+    CHECK(grants_page.grants.empty());
+    CHECK_FALSE(grants_page.truncated);
+
+    const auto outsider = h.new_principal();
+    cs::ListWorldRolesRequest outsider_roles;
+    outsider_roles.world = h.key;
+    outsider_roles.reader = outsider;
+    CHECK(require_read_rejected(h.service->list_world_roles(outsider_roles),
+                                "outsider roles") == "world.permission_denied");
+    cs::ListWorldGrantsRequest outsider_grants;
+    outsider_grants.world = h.key;
+    outsider_grants.reader = outsider;
+    CHECK(require_read_rejected(h.service->list_world_grants(outsider_grants),
+                                "outsider grants") == "world.permission_denied");
+
+    cs::ListWorldRolesRequest bad_roles;
+    bad_roles.world = h.key;
+    bad_roles.reader = h.owner;
+    bad_roles.limit = 0;
+    CHECK(require_read_rejected(h.service->list_world_roles(bad_roles), "roles limit zero") ==
+          "world.invalid_command");
+    bad_roles.limit = w::max_world_role_list_limit + 1;
+    CHECK(require_read_rejected(h.service->list_world_roles(bad_roles), "roles limit big") ==
+          "world.invalid_command");
+    bad_roles.limit = w::default_world_role_list_limit;
+    bad_roles.after_role = "";
+    CHECK(require_read_rejected(h.service->list_world_roles(bad_roles), "roles empty after") ==
+          "world.invalid_command");
+    bad_roles.after_role = "Bad";
+    CHECK(require_read_rejected(h.service->list_world_roles(bad_roles), "roles bad after") ==
+          "world.invalid_command");
+    bad_roles.after_role = "owner";
+    CHECK(require_read_rejected(h.service->list_world_roles(bad_roles), "roles owner after") ==
+          "world.invalid_command");
+    bad_roles.after_role.reset();
+    bad_roles.reader = PrincipalId{};
+    CHECK(require_read_rejected(h.service->list_world_roles(bad_roles), "roles nil reader") ==
+          "world.invalid_command");
+    bad_roles.reader = h.owner;
+    bad_roles.world.tenant = cell::TenantId{};
+    CHECK(require_read_rejected(h.service->list_world_roles(bad_roles), "roles nil tenant") ==
+          "world.invalid_command");
+
+    cs::ListWorldGrantsRequest bad_grants;
+    bad_grants.world = h.key;
+    bad_grants.reader = h.owner;
+    bad_grants.limit = 0;
+    CHECK(require_read_rejected(h.service->list_world_grants(bad_grants), "grants limit zero") ==
+          "world.invalid_command");
+    bad_grants.limit = w::max_world_grant_list_limit + 1;
+    CHECK(require_read_rejected(h.service->list_world_grants(bad_grants), "grants limit big") ==
+          "world.invalid_command");
+    bad_grants.limit = w::default_world_grant_list_limit;
+    bad_grants.after_grant = w::GrantId{};
+    CHECK(require_read_rejected(h.service->list_world_grants(bad_grants), "grants nil after") ==
+          "world.invalid_command");
+    bad_grants.after_grant.reset();
+    bad_grants.state = static_cast<w::GrantState>(0);
+    CHECK(require_read_rejected(h.service->list_world_grants(bad_grants), "grants bad state") ==
+          "world.invalid_command");
+    bad_grants.state = w::GrantState::all;
+    bad_grants.principal = PrincipalId{};
+    CHECK(require_read_rejected(h.service->list_world_grants(bad_grants), "grants nil principal") ==
+          "world.invalid_command");
+    bad_grants.principal.reset();
+    bad_grants.role_name = "Bad Role";
+    CHECK(require_read_rejected(h.service->list_world_grants(bad_grants), "grants bad role") ==
+          "world.invalid_command");
+    bad_grants.role_name.reset();
+    bad_grants.reader = PrincipalId{};
+    CHECK(require_read_rejected(h.service->list_world_grants(bad_grants), "grants nil reader") ==
           "world.invalid_command");
 }

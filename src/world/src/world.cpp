@@ -54,6 +54,24 @@ bool has_world_permission(PermissionMask effective, PermissionMask required) noe
     return (effective & required) == required;
 }
 
+const char* grant_state_name(GrantState state) noexcept {
+    switch (state) {
+    case GrantState::active: return "active";
+    case GrantState::expired: return "expired";
+    case GrantState::revoked: return "revoked";
+    case GrantState::all: return "all";
+    }
+    return "";
+}
+
+std::optional<GrantState> grant_state_from_name(std::string_view name) noexcept {
+    if (name == "active") return GrantState::active;
+    if (name == "expired") return GrantState::expired;
+    if (name == "revoked") return GrantState::revoked;
+    if (name == "all") return GrantState::all;
+    return std::nullopt;
+}
+
 bool valid_role_name(std::string_view name) noexcept {
     if (name.empty() || name.size() > max_role_name_length) return false;
     if (name == "owner") return false;

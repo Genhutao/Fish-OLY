@@ -9007,7 +9007,7 @@ awaitable<http::response<http::string_body>> handle_cell(
         co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
     }
 
-    // GET /v1/cell/worlds/{world}/roles
+    // GET /v1/cell/worlds/{world}/roles (bounded keyset page by role name)
     if (req.method() == http::verb::get && seg.size() == 5 && seg[2] == "worlds" &&
         seg[4] == "roles") {
         if (!cred->allows(api::kScopeRead))
@@ -9016,18 +9016,34 @@ awaitable<http::response<http::string_body>> handle_cell(
         if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
         const world::WorldKey world_key{*tenant, *world_id};
 
-        CellWorldReadRequest request;
+        CellWorldRoleListRequest request;
         request.world = world_key;
         request.reader = cred->principal;
-        auto roles = co_await impl.cell_offload<Result<std::vector<world::RoleView>>>(
+        const auto limit = cell_http::query_u64_checked(query, "limit");
+        if (limit.present &&
+            (!limit.valid || limit.value == 0 ||
+             limit.value > world::max_world_role_list_limit)) {
+            co_return err_res(400, "validation_failed", "limit must be 1..256");
+        }
+        if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+        const auto after_q = raw_query_param(query, "after_role",
+                                             world::max_role_name_length);
+        if (after_q.present) {
+            if (!after_q.valid || !world::valid_role_name(after_q.value)) {
+                co_return err_res(400, "validation_failed",
+                                  "after_role must be a valid role name");
+            }
+            request.after_role = after_q.value;
+        }
+        auto page = co_await impl.cell_offload<Result<world::RolePage>>(
             [gateway, request]() { return gateway->list_world_roles(request); });
-        if (!roles) co_return err_res(503, roles.error().code, roles.error().message);
-        if (!roles->has_value()) {
-            co_return err_res(cell_http::status_for(roles->error()), roles->error().code,
-                              roles->error().message);
+        if (!page) co_return err_res(503, page.error().code, page.error().message);
+        if (!page->has_value()) {
+            co_return err_res(cell_http::status_for(page->error()), page->error().code,
+                              page->error().message);
         }
         bj::array items;
-        for (const auto& role : **roles) {
+        for (const auto& role : (**page).roles) {
             bj::object item;
             item["role"] = role.policy.name;
             item["revision"] = role.policy.revision;
@@ -9041,10 +9057,11 @@ awaitable<http::response<http::string_body>> handle_cell(
         bj::object body;
         body["world"] = world_key.world.str();
         body["roles"] = std::move(items);
+        body["truncated"] = (**page).truncated;
         co_return json_res(200, std::move(body));
     }
 
-    // GET /v1/cell/worlds/{world}/grants
+    // GET /v1/cell/worlds/{world}/grants (bounded keyset page by grant id)
     if (req.method() == http::verb::get && seg.size() == 5 && seg[2] == "worlds" &&
         seg[4] == "grants") {
         if (!cred->allows(api::kScopeRead))
@@ -9053,18 +9070,65 @@ awaitable<http::response<http::string_body>> handle_cell(
         if (!world_id) co_return err_res(400, "validation_failed", world_id.error().message);
         const world::WorldKey world_key{*tenant, *world_id};
 
-        CellWorldReadRequest request;
+        CellWorldGrantListRequest request;
         request.world = world_key;
         request.reader = cred->principal;
-        auto grants = co_await impl.cell_offload<Result<std::vector<world::GrantView>>>(
+        const auto limit = cell_http::query_u64_checked(query, "limit");
+        if (limit.present &&
+            (!limit.valid || limit.value == 0 ||
+             limit.value > world::max_world_grant_list_limit)) {
+            co_return err_res(400, "validation_failed", "limit must be 1..256");
+        }
+        if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+        const auto after_q = raw_query_param(query, "after_grant", 26);
+        if (after_q.present) {
+            const auto parsed = after_q.valid
+                                    ? world::GrantId::from_string(after_q.value)
+                                    : std::nullopt;
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed",
+                                  "after_grant must be a non-nil ULID");
+            }
+            request.after_grant = *parsed;
+        }
+        const auto state_q = raw_query_param(query, "state", 16);
+        if (state_q.present) {
+            const auto parsed = state_q.valid
+                                    ? world::grant_state_from_name(state_q.value)
+                                    : std::nullopt;
+            if (!parsed) {
+                co_return err_res(400, "validation_failed",
+                                  "state must be active|expired|revoked|all");
+            }
+            request.state = *parsed;
+        }
+        const auto principal_q = raw_query_param(query, "principal", 26);
+        if (principal_q.present) {
+            const auto parsed =
+                principal_q.valid ? parse_pid(principal_q.value) : std::nullopt;
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed",
+                                  "principal must be a non-nil ULID");
+            }
+            request.principal = *parsed;
+        }
+        const auto role_q = raw_query_param(query, "role", world::max_role_name_length);
+        if (role_q.present) {
+            if (!role_q.valid || !world::valid_role_name(role_q.value)) {
+                co_return err_res(400, "validation_failed",
+                                  "role must be a valid role name");
+            }
+            request.role_name = role_q.value;
+        }
+        auto page = co_await impl.cell_offload<Result<world::GrantPage>>(
             [gateway, request]() { return gateway->list_world_grants(request); });
-        if (!grants) co_return err_res(503, grants.error().code, grants.error().message);
-        if (!grants->has_value()) {
-            co_return err_res(cell_http::status_for(grants->error()), grants->error().code,
-                              grants->error().message);
+        if (!page) co_return err_res(503, page.error().code, page.error().message);
+        if (!page->has_value()) {
+            co_return err_res(cell_http::status_for(page->error()), page->error().code,
+                              page->error().message);
         }
         bj::array items;
-        for (const auto& view : **grants) {
+        for (const auto& view : (**page).grants) {
             const auto& grant = view.grant;
             bj::object item;
             item["grant"] = grant.id.str();
@@ -9087,6 +9151,7 @@ awaitable<http::response<http::string_body>> handle_cell(
         bj::object body;
         body["world"] = world_key.world.str();
         body["grants"] = std::move(items);
+        body["truncated"] = (**page).truncated;
         co_return json_res(200, std::move(body));
     }
 
@@ -9611,7 +9676,7 @@ awaitable<http::response<http::string_body>> handle_cell(
         co_return cell_http::unknown_response(unknown.key, unknown.observation_error);
     }
 
-    // GET /v1/cell/worlds/{world}/scenes/{scene}/visitors
+    // GET /v1/cell/worlds/{world}/scenes/{scene}/visitors (bounded keyset page)
     if (req.method() == http::verb::get && seg.size() == 7 && seg[2] == "worlds" &&
         seg[4] == "scenes" && seg[6] == "visitors") {
         if (!cred->allows(api::kScopeRead))
@@ -9622,19 +9687,57 @@ awaitable<http::response<http::string_body>> handle_cell(
         if (!scene_id) co_return err_res(400, "validation_failed", scene_id.error().message);
         const scene::SceneKey scene_key{*tenant, *world_id, *scene_id};
 
-        CellSceneReadRequest request;
+        CellSceneVisitorListRequest request;
         request.key = scene_key;
         request.reader = cred->principal;
-        auto grants = co_await impl.cell_offload<
-            Result<std::vector<scene::SceneVisitorGrantView>>>(
+        const auto limit = cell_http::query_u64_checked(query, "limit");
+        if (limit.present &&
+            (!limit.valid || limit.value == 0 ||
+             limit.value > scene::max_scene_member_list_limit)) {
+            co_return err_res(400, "validation_failed", "limit must be 1..1024");
+        }
+        if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+        const auto after_q = raw_query_param(query, "after_grant", 26);
+        if (after_q.present) {
+            const auto parsed =
+                after_q.valid ? scene::SceneVisitorGrantId::from_string(after_q.value)
+                              : std::nullopt;
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed",
+                                  "after_grant must be a non-nil ULID");
+            }
+            request.after_grant = *parsed;
+        }
+        const auto state_q = raw_query_param(query, "state", 16);
+        if (state_q.present) {
+            const auto parsed = state_q.valid
+                                    ? scene::scene_visitor_state_from_name(state_q.value)
+                                    : std::nullopt;
+            if (!parsed) {
+                co_return err_res(400, "validation_failed",
+                                  "state must be active|expired|revoked|all");
+            }
+            request.state = *parsed;
+        }
+        const auto principal_q = raw_query_param(query, "principal", 26);
+        if (principal_q.present) {
+            const auto parsed =
+                principal_q.valid ? parse_pid(principal_q.value) : std::nullopt;
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed",
+                                  "principal must be a non-nil ULID");
+            }
+            request.principal = *parsed;
+        }
+        auto page = co_await impl.cell_offload<Result<scene::SceneVisitorPage>>(
             [gateway, request]() { return gateway->list_scene_visitors(request); });
-        if (!grants) co_return err_res(503, grants.error().code, grants.error().message);
-        if (!grants->has_value()) {
-            co_return err_res(cell_http::status_for(grants->error()), grants->error().code,
-                              grants->error().message);
+        if (!page) co_return err_res(503, page.error().code, page.error().message);
+        if (!page->has_value()) {
+            co_return err_res(cell_http::status_for(page->error()), page->error().code,
+                              page->error().message);
         }
         bj::array visitors;
-        for (const auto& grant : **grants) {
+        for (const auto& grant : (**page).visitors) {
             bj::object item;
             item["grant"] = grant.id.str();
             item["principal"] = grant.principal.str();
@@ -9648,6 +9751,7 @@ awaitable<http::response<http::string_body>> handle_cell(
         bj::object response;
         response["scene"] = scene_key.scene.str();
         response["visitors"] = std::move(visitors);
+        response["truncated"] = (**page).truncated;
         co_return json_res(200, std::move(response));
     }
 
@@ -10163,7 +10267,7 @@ awaitable<http::response<http::string_body>> handle_cell(
         co_return json_res(200, std::move(response));
     }
 
-    // GET /v1/cell/worlds/{world}/scenes/{scene}/participants
+    // GET /v1/cell/worlds/{world}/scenes/{scene}/participants (bounded keyset page)
     if (req.method() == http::verb::get && seg.size() == 7 && seg[2] == "worlds" &&
         seg[4] == "scenes" && seg[6] == "participants") {
         if (!cred->allows(api::kScopeRead))
@@ -10174,21 +10278,34 @@ awaitable<http::response<http::string_body>> handle_cell(
         if (!scene_id) co_return err_res(400, "validation_failed", scene_id.error().message);
         const scene::SceneKey scene_key{*tenant, *world_id, *scene_id};
 
-        CellSceneReadRequest request;
+        CellSceneParticipantListRequest request;
         request.key = scene_key;
         request.reader = cred->principal;
-        auto participants = co_await impl.cell_offload<
-            Result<std::vector<scene::SceneParticipantView>>>(
-            [gateway, request]() { return gateway->list_scene_participants(request); });
-        if (!participants) {
-            co_return err_res(503, participants.error().code, participants.error().message);
+        const auto limit = cell_http::query_u64_checked(query, "limit");
+        if (limit.present &&
+            (!limit.valid || limit.value == 0 ||
+             limit.value > scene::max_scene_member_list_limit)) {
+            co_return err_res(400, "validation_failed", "limit must be 1..1024");
         }
-        if (!participants->has_value()) {
-            co_return err_res(cell_http::status_for(participants->error()),
-                              participants->error().code, participants->error().message);
+        if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+        const auto after_q = raw_query_param(query, "after_principal", 26);
+        if (after_q.present) {
+            const auto parsed = after_q.valid ? parse_pid(after_q.value) : std::nullopt;
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed",
+                                  "after_principal must be a non-nil ULID");
+            }
+            request.after_principal = *parsed;
+        }
+        auto page = co_await impl.cell_offload<Result<scene::SceneParticipantPage>>(
+            [gateway, request]() { return gateway->list_scene_participants(request); });
+        if (!page) co_return err_res(503, page.error().code, page.error().message);
+        if (!page->has_value()) {
+            co_return err_res(cell_http::status_for(page->error()), page->error().code,
+                              page->error().message);
         }
         bj::array items;
-        for (const auto& participant : **participants) {
+        for (const auto& participant : (**page).participants) {
             bj::object item;
             item["principal"] = participant.principal.str();
             item["present"] = participant.present;
@@ -10207,10 +10324,11 @@ awaitable<http::response<http::string_body>> handle_cell(
         bj::object response;
         response["scene"] = scene_key.scene.str();
         response["participants"] = std::move(items);
+        response["truncated"] = (**page).truncated;
         co_return json_res(200, std::move(response));
     }
 
-    // GET /v1/cell/worlds/{world}/scenes/{scene}/presence
+    // GET /v1/cell/worlds/{world}/scenes/{scene}/presence (bounded keyset page)
     if (req.method() == http::verb::get && seg.size() == 7 && seg[2] == "worlds" &&
         seg[4] == "scenes" && seg[6] == "presence") {
         if (!cred->allows(api::kScopeRead))
@@ -10221,24 +10339,40 @@ awaitable<http::response<http::string_body>> handle_cell(
         if (!scene_id) co_return err_res(400, "validation_failed", scene_id.error().message);
         const scene::SceneKey scene_key{*tenant, *world_id, *scene_id};
 
-        CellSceneReadRequest request;
+        CellScenePresenceListRequest request;
         request.key = scene_key;
         request.reader = cred->principal;
-        auto presence = co_await impl.cell_offload<
-            Result<std::vector<scene::ScenePresenceView>>>(
+        const auto limit = cell_http::query_u64_checked(query, "limit");
+        if (limit.present &&
+            (!limit.valid || limit.value == 0 ||
+             limit.value > scene::max_scene_member_list_limit)) {
+            co_return err_res(400, "validation_failed", "limit must be 1..1024");
+        }
+        if (limit.present) request.limit = static_cast<std::uint32_t>(limit.value);
+        const auto after_q = raw_query_param(query, "after_principal", 26);
+        if (after_q.present) {
+            const auto parsed = after_q.valid ? parse_pid(after_q.value) : std::nullopt;
+            if (!parsed || parsed->is_nil()) {
+                co_return err_res(400, "validation_failed",
+                                  "after_principal must be a non-nil ULID");
+            }
+            request.after_principal = *parsed;
+        }
+        auto page = co_await impl.cell_offload<Result<scene::ScenePresencePage>>(
             [gateway, request]() { return gateway->list_scene_presence(request); });
-        if (!presence) co_return err_res(503, presence.error().code, presence.error().message);
-        if (!presence->has_value()) {
-            co_return err_res(cell_http::status_for(presence->error()), presence->error().code,
-                              presence->error().message);
+        if (!page) co_return err_res(503, page.error().code, page.error().message);
+        if (!page->has_value()) {
+            co_return err_res(cell_http::status_for(page->error()), page->error().code,
+                              page->error().message);
         }
         bj::array items;
-        for (const auto& entry : **presence) {
+        for (const auto& entry : (**page).presence) {
             items.push_back(cell_http::scene_presence_json(entry));
         }
         bj::object response;
         response["scene"] = scene_key.scene.str();
         response["presence"] = std::move(items);
+        response["truncated"] = (**page).truncated;
         co_return json_res(200, std::move(response));
     }
 

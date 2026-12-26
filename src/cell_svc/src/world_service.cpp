@@ -608,20 +608,40 @@ Result<world::WorldPage> list_worlds(cell::PostgresCellStore& store,
     return store.list_worlds(store_request);
 }
 
-Result<std::vector<world::RoleView>> read_world_roles(cell::PostgresCellStore& store,
-                                                      const WorldReadRequest& request) {
-    if (!valid_world_key(request.world) || request.reader.is_nil()) {
-        return unexpected(err("cell.invalid_command", "invalid world read scope"));
+Result<world::RolePage> read_world_roles(cell::PostgresCellStore& store,
+                                         const ListWorldRolesRequest& request) {
+    if (!valid_world_key(request.world) || request.reader.is_nil() ||
+        request.limit == 0 || request.limit > world::max_world_role_list_limit ||
+        (request.after_role && !world::valid_role_name(*request.after_role))) {
+        return unexpected(err("world.invalid_command", "invalid world role list request"));
     }
-    return store.list_world_roles(request.world, request.reader);
+    world::RoleListRequest store_request;
+    store_request.key = request.world;
+    store_request.reader = request.reader;
+    store_request.limit = request.limit;
+    store_request.after_role = request.after_role;
+    return store.list_world_roles(store_request);
 }
 
-Result<std::vector<world::GrantView>> read_world_grants(cell::PostgresCellStore& store,
-                                                        const WorldReadRequest& request) {
-    if (!valid_world_key(request.world) || request.reader.is_nil()) {
-        return unexpected(err("cell.invalid_command", "invalid world read scope"));
+Result<world::GrantPage> read_world_grants(cell::PostgresCellStore& store,
+                                           const ListWorldGrantsRequest& request) {
+    if (!valid_world_key(request.world) || request.reader.is_nil() ||
+        request.limit == 0 || request.limit > world::max_world_grant_list_limit ||
+        (request.after_grant && request.after_grant->is_nil()) ||
+        !world::valid_grant_state(request.state) ||
+        (request.principal && request.principal->is_nil()) ||
+        (request.role_name && !world::valid_role_name(*request.role_name))) {
+        return unexpected(err("world.invalid_command", "invalid world grant list request"));
     }
-    return store.list_world_grants(request.world, request.reader);
+    world::GrantListRequest store_request;
+    store_request.key = request.world;
+    store_request.reader = request.reader;
+    store_request.limit = request.limit;
+    store_request.after_grant = request.after_grant;
+    store_request.state = request.state;
+    store_request.principal = request.principal;
+    store_request.role_name = request.role_name;
+    return store.list_world_grants(store_request);
 }
 
 } // namespace oly::cell_svc::detail

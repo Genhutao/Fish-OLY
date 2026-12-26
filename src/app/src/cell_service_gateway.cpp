@@ -367,21 +367,28 @@ Result<world::WorldPage> CellServiceGateway::list_worlds(
     return service_->list_worlds(converted);
 }
 
-Result<std::vector<world::RoleView>> CellServiceGateway::list_world_roles(
-    const api::CellWorldReadRequest& request) {
+Result<world::RolePage> CellServiceGateway::list_world_roles(
+    const api::CellWorldRoleListRequest& request) {
     if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
-    cell_svc::WorldReadRequest converted;
+    cell_svc::ListWorldRolesRequest converted;
     converted.world = request.world;
     converted.reader = request.reader;
+    converted.limit = request.limit;
+    converted.after_role = request.after_role;
     return service_->list_world_roles(converted);
 }
 
-Result<std::vector<world::GrantView>> CellServiceGateway::list_world_grants(
-    const api::CellWorldReadRequest& request) {
+Result<world::GrantPage> CellServiceGateway::list_world_grants(
+    const api::CellWorldGrantListRequest& request) {
     if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
-    cell_svc::WorldReadRequest converted;
+    cell_svc::ListWorldGrantsRequest converted;
     converted.world = request.world;
     converted.reader = request.reader;
+    converted.limit = request.limit;
+    converted.after_grant = request.after_grant;
+    converted.state = request.state;
+    converted.principal = request.principal;
+    converted.role_name = request.role_name;
     return service_->list_world_grants(converted);
 }
 
@@ -540,30 +547,38 @@ Result<scene::ScenePage> CellServiceGateway::list_scenes(
     return service_->list_scenes(converted);
 }
 
-Result<std::vector<scene::SceneParticipantView>> CellServiceGateway::list_scene_participants(
-    const api::CellSceneReadRequest& request) {
+Result<scene::SceneParticipantPage> CellServiceGateway::list_scene_participants(
+    const api::CellSceneParticipantListRequest& request) {
     if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
-    cell_svc::SceneReadRequest converted;
+    cell_svc::SceneParticipantListRequest converted;
     converted.key = request.key;
     converted.reader = request.reader;
+    converted.limit = request.limit;
+    converted.after_principal = request.after_principal;
     return service_->list_scene_participants(converted);
 }
 
-Result<std::vector<scene::ScenePresenceView>> CellServiceGateway::list_scene_presence(
-    const api::CellSceneReadRequest& request) {
+Result<scene::ScenePresencePage> CellServiceGateway::list_scene_presence(
+    const api::CellScenePresenceListRequest& request) {
     if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
-    cell_svc::SceneReadRequest converted;
+    cell_svc::ScenePresenceListRequest converted;
     converted.key = request.key;
     converted.reader = request.reader;
+    converted.limit = request.limit;
+    converted.after_principal = request.after_principal;
     return service_->list_scene_presence(converted);
 }
 
-Result<std::vector<scene::SceneVisitorGrantView>> CellServiceGateway::list_scene_visitors(
-    const api::CellSceneReadRequest& request) {
+Result<scene::SceneVisitorPage> CellServiceGateway::list_scene_visitors(
+    const api::CellSceneVisitorListRequest& request) {
     if (!service_) return unexpected(err("cell.unavailable", "cell service is not configured"));
-    cell_svc::SceneReadRequest converted;
+    cell_svc::SceneVisitorListRequest converted;
     converted.key = request.key;
     converted.reader = request.reader;
+    converted.limit = request.limit;
+    converted.after_grant = request.after_grant;
+    converted.state = request.state;
+    converted.principal = request.principal;
     return service_->list_scene_visitors(converted);
 }
 

@@ -79,4 +79,23 @@ std::optional<SceneModerationAction> scene_moderation_action_from_name(
     return std::nullopt;
 }
 
+const char* scene_visitor_state_name(SceneVisitorState state) noexcept {
+    switch (state) {
+    case SceneVisitorState::active: return "active";
+    case SceneVisitorState::expired: return "expired";
+    case SceneVisitorState::revoked: return "revoked";
+    case SceneVisitorState::all: return "all";
+    }
+    return "";
+}
+
+std::optional<SceneVisitorState> scene_visitor_state_from_name(
+    std::string_view name) noexcept {
+    if (name == "active") return SceneVisitorState::active;
+    if (name == "expired") return SceneVisitorState::expired;
+    if (name == "revoked") return SceneVisitorState::revoked;
+    if (name == "all") return SceneVisitorState::all;
+    return std::nullopt;
+}
+
 } // namespace oly::scene

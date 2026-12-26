@@ -771,13 +771,13 @@ Result<world::WorldPage> CellService::list_worlds(const ListWorldsRequest& reque
     return detail::list_worlds(*impl_->store, request);
 }
 
-Result<std::vector<world::RoleView>> CellService::list_world_roles(
-    const WorldReadRequest& request) {
+Result<world::RolePage> CellService::list_world_roles(
+    const ListWorldRolesRequest& request) {
     return detail::read_world_roles(*impl_->store, request);
 }
 
-Result<std::vector<world::GrantView>> CellService::list_world_grants(
-    const WorldReadRequest& request) {
+Result<world::GrantPage> CellService::list_world_grants(
+    const ListWorldGrantsRequest& request) {
     return detail::read_world_grants(*impl_->store, request);
 }
 
@@ -840,18 +840,18 @@ Result<scene::ScenePage> CellService::list_scenes(const SceneListRequest& reques
     return detail::read_scenes(*impl_->store, request);
 }
 
-Result<std::vector<scene::SceneParticipantView>> CellService::list_scene_participants(
-    const SceneReadRequest& request) {
+Result<scene::SceneParticipantPage> CellService::list_scene_participants(
+    const SceneParticipantListRequest& request) {
     return detail::read_scene_participants(*impl_->store, request);
 }
 
-Result<std::vector<scene::ScenePresenceView>> CellService::list_scene_presence(
-    const SceneReadRequest& request) {
+Result<scene::ScenePresencePage> CellService::list_scene_presence(
+    const ScenePresenceListRequest& request) {
     return detail::read_scene_presence(*impl_->store, request);
 }
 
-Result<std::vector<scene::SceneVisitorGrantView>> CellService::list_scene_visitors(
-    const SceneReadRequest& request) {
+Result<scene::SceneVisitorPage> CellService::list_scene_visitors(
+    const SceneVisitorListRequest& request) {
     return detail::read_scene_visitors(*impl_->store, request);
 }
 

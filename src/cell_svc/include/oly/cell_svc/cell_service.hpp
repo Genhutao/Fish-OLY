@@ -294,8 +294,8 @@ public:
     WorldCommandOutcome set_world_lifecycle(const SetWorldLifecycleRequest& request);
     Result<world::WorldView> get_world(const WorldReadRequest& request);
     Result<world::WorldPage> list_worlds(const ListWorldsRequest& request);
-    Result<std::vector<world::RoleView>> list_world_roles(const WorldReadRequest& request);
-    Result<std::vector<world::GrantView>> list_world_grants(const WorldReadRequest& request);
+    Result<world::RolePage> list_world_roles(const ListWorldRolesRequest& request);
+    Result<world::GrantPage> list_world_grants(const ListWorldGrantsRequest& request);
 
     // F2 scene / co-presence operations. Control-plane mutations ride the world
     // control stream and retain F1 identity/receipt/UnknownCommit semantics. Data-plane
@@ -314,12 +314,12 @@ public:
     scene::SceneRetentionOutcome set_scene_retention(const SetSceneRetentionRequest& request);
     Result<scene::SceneView> get_scene(const SceneReadRequest& request);
     Result<scene::ScenePage> list_scenes(const SceneListRequest& request);
-    Result<std::vector<scene::SceneParticipantView>> list_scene_participants(
-        const SceneReadRequest& request);
-    Result<std::vector<scene::ScenePresenceView>> list_scene_presence(
-        const SceneReadRequest& request);
-    Result<std::vector<scene::SceneVisitorGrantView>> list_scene_visitors(
-        const SceneReadRequest& request);
+    Result<scene::SceneParticipantPage> list_scene_participants(
+        const SceneParticipantListRequest& request);
+    Result<scene::ScenePresencePage> list_scene_presence(
+        const ScenePresenceListRequest& request);
+    Result<scene::SceneVisitorPage> list_scene_visitors(
+        const SceneVisitorListRequest& request);
     Result<scene::SceneMessagePage> list_scene_messages(const SceneMessageReadRequest& request);
     Result<scene::SceneRetentionPolicyView> get_scene_retention(
         const SceneRetentionQuery& request);

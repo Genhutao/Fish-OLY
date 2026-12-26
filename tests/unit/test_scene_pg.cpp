@@ -267,6 +267,30 @@ cs::SceneReadRequest scene_read_request(const SceneHarness& h, PrincipalId reade
     return request;
 }
 
+cs::SceneParticipantListRequest scene_participant_list_request(
+    const SceneHarness& h, PrincipalId reader, sc::SceneId scene) {
+    cs::SceneParticipantListRequest request;
+    request.key = scene_key(h, scene);
+    request.reader = reader;
+    return request;
+}
+
+cs::ScenePresenceListRequest scene_presence_list_request(
+    const SceneHarness& h, PrincipalId reader, sc::SceneId scene) {
+    cs::ScenePresenceListRequest request;
+    request.key = scene_key(h, scene);
+    request.reader = reader;
+    return request;
+}
+
+cs::SceneVisitorListRequest scene_visitor_list_request(
+    const SceneHarness& h, PrincipalId reader, sc::SceneId scene) {
+    cs::SceneVisitorListRequest request;
+    request.key = scene_key(h, scene);
+    request.reader = reader;
+    return request;
+}
+
 cs::SceneMessageReadRequest scene_message_read_request(const SceneHarness& h, PrincipalId reader,
                                                        sc::SceneId scene,
                                                        std::uint64_t after_seq,
@@ -397,26 +421,25 @@ void expect_duplicate_scene_code(std::string_view code, const char* what) {
            code.find("version_conflict") != std::string_view::npos));
 }
 
-const sc::SceneVisitorGrantView* find_visitor(
-    const std::vector<sc::SceneVisitorGrantView>& visitors,
-    sc::SceneVisitorGrantId id) {
-    for (const auto& view : visitors) {
+const sc::SceneVisitorGrantView* find_visitor(const sc::SceneVisitorPage& page,
+                                               sc::SceneVisitorGrantId id) {
+    for (const auto& view : page.visitors) {
         if (view.id == id) return &view;
     }
     return nullptr;
 }
 
-const sc::SceneParticipantView* find_participant(
-    const std::vector<sc::SceneParticipantView>& participants, PrincipalId principal) {
-    for (const auto& view : participants) {
+const sc::SceneParticipantView* find_participant(const sc::SceneParticipantPage& page,
+                                                 PrincipalId principal) {
+    for (const auto& view : page.participants) {
         if (view.principal == principal) return &view;
     }
     return nullptr;
 }
 
-const sc::ScenePresenceView* find_presence(
-    const std::vector<sc::ScenePresenceView>& presences, PrincipalId principal) {
-    for (const auto& view : presences) {
+const sc::ScenePresenceView* find_presence(const sc::ScenePresencePage& page,
+                                           PrincipalId principal) {
+    for (const auto& view : page.presence) {
         if (view.principal == principal) return &view;
     }
     return nullptr;
@@ -526,7 +549,7 @@ TEST_CASE("Scene PG control plane creates replays updates and enforces lifecycle
         "permission_denied", "outsider list scenes");
     expect_code_contains(
         require_read_rejected(
-            h.service->list_scene_visitors(scene_read_request(h, outsider, scene_a)),
+            h.service->list_scene_visitors(scene_visitor_list_request(h, outsider, scene_a)),
             "outsider list visitors"),
         "permission_denied", "outsider list visitors");
 
@@ -757,7 +780,7 @@ TEST_CASE("Scene PG presence leases enforce capacity heartbeat generations and c
         "not_present", "leave when not present");
 
     const auto participants_after_leave = require_ok(
-        h.service->list_scene_participants(scene_read_request(h, h.owner, scene_a)),
+        h.service->list_scene_participants(scene_participant_list_request(h, h.owner, scene_a)),
         "participants after leave");
     const auto* owner_participant = find_participant(participants_after_leave, h.owner);
     REQUIRE(owner_participant != nullptr);
@@ -765,9 +788,9 @@ TEST_CASE("Scene PG presence leases enforce capacity heartbeat generations and c
     CHECK(owner_participant->left_at.has_value());
     CHECK_FALSE(owner_participant->presence.has_value());
     CHECK(require_ok(h.service->list_scene_presence(
-                         scene_read_request(h, h.owner, scene_a)),
+                         scene_presence_list_request(h, h.owner, scene_a)),
                      "presence after leave")
-              .empty());
+              .presence.empty());
 
     const auto member_enter_req =
         enter_scene_request(h, member, h.new_command(), scene_a, 30000);
@@ -778,11 +801,11 @@ TEST_CASE("Scene PG presence leases enforce capacity heartbeat generations and c
     CHECK(member_entered.presence.generation == 1);
 
     const auto presences = require_ok(
-        h.service->list_scene_presence(scene_read_request(h, h.owner, scene_a)),
+        h.service->list_scene_presence(scene_presence_list_request(h, h.owner, scene_a)),
         "list presence member");
-    REQUIRE(presences.size() == 1);
-    CHECK(presences[0].principal == member);
-    CHECK(presences[0].generation == 1);
+    REQUIRE(presences.presence.size() == 1);
+    CHECK(presences.presence[0].principal == member);
+    CHECK(presences.presence[0].generation == 1);
     const auto* member_presence = find_presence(presences, member);
     REQUIRE(member_presence != nullptr);
     CHECK(member_presence->expires_at.value > member_presence->last_heartbeat_at.value);
@@ -868,13 +891,13 @@ TEST_CASE("Scene PG presence TTL expiry hides presence rejects heartbeat and all
         "enter with short ttl", "presence");
     CHECK(entered.presence.generation == 1);
     const auto immediate = require_ok(
-        h.service->list_scene_presence(scene_read_request(h, h.owner, scene_a)),
+        h.service->list_scene_presence(scene_presence_list_request(h, h.owner, scene_a)),
         "presence immediately after enter");
-    REQUIRE(immediate.size() == 1);
-    CHECK(immediate[0].principal == h.owner);
+    REQUIRE(immediate.presence.size() == 1);
+    CHECK(immediate.presence[0].principal == h.owner);
 
     const auto participants_before = require_ok(
-        h.service->list_scene_participants(scene_read_request(h, h.owner, scene_a)),
+        h.service->list_scene_participants(scene_participant_list_request(h, h.owner, scene_a)),
         "participants before expiry");
     const auto* before_participant = find_participant(participants_before, h.owner);
     REQUIRE(before_participant != nullptr);
@@ -885,11 +908,11 @@ TEST_CASE("Scene PG presence TTL expiry hides presence rejects heartbeat and all
     cell_pg::sql(pg->conn, "SELECT pg_sleep(0.25)");
 
     const auto hidden = require_ok(
-        h.service->list_scene_presence(scene_read_request(h, h.owner, scene_a)),
+        h.service->list_scene_presence(scene_presence_list_request(h, h.owner, scene_a)),
         "presence after expiry");
-    CHECK(hidden.empty());
+    CHECK(hidden.presence.empty());
     const auto participants_after = require_ok(
-        h.service->list_scene_participants(scene_read_request(h, h.owner, scene_a)),
+        h.service->list_scene_participants(scene_participant_list_request(h, h.owner, scene_a)),
         "participants after expiry");
     const auto* after_participant = find_participant(participants_after, h.owner);
     REQUIRE(after_participant != nullptr);
@@ -914,10 +937,10 @@ TEST_CASE("Scene PG presence TTL expiry hides presence rejects heartbeat and all
           entered.presence.last_heartbeat_at.value);
 
     const auto visible_again = require_ok(
-        h.service->list_scene_presence(scene_read_request(h, h.owner, scene_a)),
+        h.service->list_scene_presence(scene_presence_list_request(h, h.owner, scene_a)),
         "presence after re-enter");
-    REQUIRE(visible_again.size() == 1);
-    CHECK(visible_again[0].principal == h.owner);
+    REQUIRE(visible_again.presence.size() == 1);
+    CHECK(visible_again.presence[0].principal == h.owner);
     const auto heartbeat_again = require_variant_ok<sc::ScenePresenceResult>(
         h.service->heartbeat_scene(heartbeat_scene_request(
             h, h.owner, h.new_command(), scene_a,
@@ -987,10 +1010,10 @@ TEST_CASE("Scene PG visitor grants isolate scenes enforce permissions expiry and
     CHECK(world_pg::same_receipt(granted_view_replay.receipt, granted_view.receipt));
 
     const auto visitors_one = require_ok(
-        h.service->list_scene_visitors(scene_read_request(h, h.owner, scene_a)),
+        h.service->list_scene_visitors(scene_visitor_list_request(h, h.owner, scene_a)),
         "list visitors one");
-    REQUIRE(visitors_one.size() == 1);
-    const auto& view_grant = visitors_one[0];
+    REQUIRE(visitors_one.visitors.size() == 1);
+    const auto& view_grant = visitors_one.visitors[0];
     CHECK(view_grant.id == view_grant_id);
     CHECK(view_grant.key == scene_key(h, scene_a));
     CHECK(view_grant.principal == visitor);
@@ -1021,7 +1044,7 @@ TEST_CASE("Scene PG visitor grants isolate scenes enforce permissions expiry and
         "permission_denied", "visitor denied scene listing");
     expect_code_contains(
         require_read_rejected(
-            h.service->list_scene_visitors(scene_read_request(h, visitor, scene_a)),
+            h.service->list_scene_visitors(scene_visitor_list_request(h, visitor, scene_a)),
             "view-only list visitors"),
         "permission_denied", "visitor denied admin visitor listing");
     expect_code_contains(
@@ -1053,9 +1076,9 @@ TEST_CASE("Scene PG visitor grants isolate scenes enforce permissions expiry and
     const auto guest_grant_id = granted_guest.effect.scene_grant_id;
 
     const auto visitors_two = require_ok(
-        h.service->list_scene_visitors(scene_read_request(h, h.owner, scene_a)),
+        h.service->list_scene_visitors(scene_visitor_list_request(h, h.owner, scene_a)),
         "list visitors two");
-    REQUIRE(visitors_two.size() == 2);
+    REQUIRE(visitors_two.visitors.size() == 2);
     const auto* guest_grant = find_visitor(visitors_two, guest_grant_id);
     REQUIRE(guest_grant != nullptr);
     CHECK(guest_grant->principal == guest);
@@ -1157,7 +1180,7 @@ TEST_CASE("Scene PG visitor grants isolate scenes enforce permissions expiry and
         "WHERE tenant_id = $1 AND world_id = $2 AND grant_id = $3 "
         "AND revoked_at_ms IS NOT NULL", grant_args) == 1);
     const auto visitors_after = require_ok(
-        h.service->list_scene_visitors(scene_read_request(h, h.owner, scene_a)),
+        h.service->list_scene_visitors(scene_visitor_list_request(h, h.owner, scene_a)),
         "list visitors after revoke");
     const auto* revoked_view = find_visitor(visitors_after, view_grant_id);
     REQUIRE(revoked_view != nullptr);
@@ -1325,7 +1348,7 @@ TEST_CASE("Scene PG messages sequence replay conflicts bounded paging and restar
     CHECK(restart_replay.replayed);
     CHECK(restart_replay.message == msg1.message);
     const auto restart_presence = require_ok(
-        restarted->list_scene_presence(scene_read_request(h, h.owner, scene_a)),
+        restarted->list_scene_presence(scene_presence_list_request(h, h.owner, scene_a)),
         "restart presence");
     const auto* restart_owner_presence = find_presence(restart_presence, h.owner);
     REQUIRE(restart_owner_presence != nullptr);
@@ -1916,4 +1939,282 @@ TEST_CASE("Scene PG lists scenes with bounded keyset pages and lifecycle filters
         invalid.world.tenant = cell::TenantId{};
         CHECK(rejected(invalid, "list nil tenant") == "cell.invalid_command");
     }
+}
+
+TEST_CASE("Scene PG pages participants presence and visitors with keyset cursors and filters",
+          "[integration][cell_pg][scene]") {
+    auto pg = world_pg::open_world_fixture();
+    if (!pg) SKIP("OLY_PG_DSN is not set; real PostgreSQL scene integration skipped");
+    SceneHarness h{*pg};
+    create_world(h);
+    require_committed(
+        h.service->publish_world_role(publish_world_role_request(
+            h, h.owner, h.new_command(), "player",
+            w::perm_read_world | w::perm_enter_scene, 0)),
+        "publish player role");
+    const auto p1 = h.new_principal();
+    const auto p2 = h.new_principal();
+    require_committed(
+        h.service->issue_world_grant(issue_world_grant_request(
+            h, h.owner, h.new_command(), p1, "player")),
+        "grant player to p1");
+    require_committed(
+        h.service->issue_world_grant(issue_world_grant_request(
+            h, h.owner, h.new_command(), p2, "player")),
+        "grant player to p2");
+    const auto scene_a = h.new_scene();
+    require_committed(
+        h.service->create_scene(create_scene_request(
+            h, h.owner, h.new_command(), scene_a, "Paged Room", 16)),
+        "create paged scene");
+
+    require_variant_ok<sc::ScenePresenceResult>(
+        h.service->enter_scene(enter_scene_request(
+            h, h.owner, h.new_command(), scene_a, 30000)),
+        "owner enter", "presence");
+    require_variant_ok<sc::ScenePresenceResult>(
+        h.service->enter_scene(enter_scene_request(
+            h, p1, h.new_command(), scene_a, 30000)),
+        "p1 enter", "presence");
+    require_variant_ok<sc::ScenePresenceResult>(
+        h.service->enter_scene(enter_scene_request(
+            h, p2, h.new_command(), scene_a, 30000)),
+        "p2 enter", "presence");
+    require_variant_ok<sc::SceneLeaveResult>(
+        h.service->leave_scene(leave_scene_request(
+            h, p2, h.new_command(), scene_a)),
+        "p2 leave", "leave");
+
+    const auto sorted_principals = [](std::vector<PrincipalId> ids) {
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    };
+    const auto participant_ids = [](const sc::SceneParticipantPage& page) {
+        std::vector<PrincipalId> ids;
+        for (const auto& view : page.participants) ids.push_back(view.principal);
+        return ids;
+    };
+    const auto presence_ids = [](const sc::ScenePresencePage& page) {
+        std::vector<PrincipalId> ids;
+        for (const auto& view : page.presence) ids.push_back(view.principal);
+        return ids;
+    };
+    const auto visitor_ids = [](const sc::SceneVisitorPage& page) {
+        std::vector<sc::SceneVisitorGrantId> ids;
+        for (const auto& view : page.visitors) ids.push_back(view.id);
+        return ids;
+    };
+
+    const auto all_principals = sorted_principals({h.owner, p1, p2});
+    auto participants_request = scene_participant_list_request(h, h.owner, scene_a);
+    auto participants_page = require_ok(
+        h.service->list_scene_participants(participants_request), "list participants");
+    REQUIRE(participants_page.participants.size() == 3);
+    CHECK(participant_ids(participants_page) == all_principals);
+    CHECK_FALSE(participants_page.truncated);
+    const auto* p1_view = find_participant(participants_page, p1);
+    REQUIRE(p1_view != nullptr);
+    CHECK(p1_view->present);
+    CHECK_FALSE(p1_view->left_at.has_value());
+    REQUIRE(p1_view->presence.has_value());
+    const auto* p2_view = find_participant(participants_page, p2);
+    REQUIRE(p2_view != nullptr);
+    CHECK_FALSE(p2_view->present);
+    CHECK(p2_view->left_at.has_value());
+    CHECK_FALSE(p2_view->presence.has_value());
+
+    participants_request.limit = 2;
+    participants_page = require_ok(
+        h.service->list_scene_participants(participants_request), "participants page one");
+    REQUIRE(participants_page.participants.size() == 2);
+    CHECK(participant_ids(participants_page) ==
+          std::vector<PrincipalId>{all_principals[0], all_principals[1]});
+    CHECK(participants_page.truncated);
+    participants_request.after_principal = all_principals[1];
+    participants_page = require_ok(
+        h.service->list_scene_participants(participants_request), "participants page two");
+    REQUIRE(participants_page.participants.size() == 1);
+    CHECK(participants_page.participants[0].principal == all_principals[2]);
+    CHECK_FALSE(participants_page.truncated);
+    participants_request.after_principal = all_principals[2];
+    participants_page = require_ok(
+        h.service->list_scene_participants(participants_request), "participants after end");
+    CHECK(participants_page.participants.empty());
+    CHECK_FALSE(participants_page.truncated);
+
+    const auto live_presence = sorted_principals({h.owner, p1});
+    auto presence_request = scene_presence_list_request(h, h.owner, scene_a);
+    auto presence_page = require_ok(
+        h.service->list_scene_presence(presence_request), "list presence");
+    REQUIRE(presence_page.presence.size() == 2);
+    CHECK(presence_ids(presence_page) == live_presence);
+    CHECK_FALSE(presence_page.truncated);
+    presence_request.limit = 1;
+    presence_page = require_ok(
+        h.service->list_scene_presence(presence_request), "presence page one");
+    REQUIRE(presence_page.presence.size() == 1);
+    CHECK(presence_page.presence[0].principal == live_presence[0]);
+    CHECK(presence_page.truncated);
+    presence_request.after_principal = live_presence[0];
+    presence_page = require_ok(
+        h.service->list_scene_presence(presence_request), "presence page two");
+    REQUIRE(presence_page.presence.size() == 1);
+    CHECK(presence_page.presence[0].principal == live_presence[1]);
+    CHECK_FALSE(presence_page.truncated);
+
+    const auto visitor_a = h.new_principal();
+    const auto visitor_b = h.new_principal();
+    const auto grant_a = require_committed(
+        h.service->grant_scene_visitor(grant_scene_visitor_request(
+            h, h.owner, h.new_command(), scene_a, visitor_a, sc::scene_perm_view)),
+        "grant visitor A").effect.scene_grant_id;
+    const auto expiry = world_pg::wall_now(pg->conn) + 1'500;
+    const auto grant_b = require_committed(
+        h.service->grant_scene_visitor(grant_scene_visitor_request(
+            h, h.owner, h.new_command(), scene_a, visitor_b,
+            sc::scene_perm_view | sc::scene_perm_speak,
+            cell::UnixMillis{expiry})),
+        "grant visitor B").effect.scene_grant_id;
+    const auto grant_c = require_committed(
+        h.service->grant_scene_visitor(grant_scene_visitor_request(
+            h, h.owner, h.new_command(), scene_a, visitor_a, sc::scene_all_permissions)),
+        "grant visitor C").effect.scene_grant_id;
+
+    cell_pg::sql(pg->conn, "SELECT pg_sleep(1.7)");
+    require_committed(
+        h.service->revoke_scene_visitor(revoke_scene_visitor_request(
+            h, h.owner, h.new_command(), scene_a, grant_a)),
+        "revoke visitor A");
+
+    const auto sorted_grants = [](std::vector<sc::SceneVisitorGrantId> ids) {
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    };
+    auto visitors_request = scene_visitor_list_request(h, h.owner, scene_a);
+    auto visitors_page = require_ok(
+        h.service->list_scene_visitors(visitors_request), "list visitors");
+    CHECK(visitor_ids(visitors_page) == sorted_grants({grant_a, grant_b, grant_c}));
+    CHECK_FALSE(visitors_page.truncated);
+
+    visitors_request.state = sc::SceneVisitorState::active;
+    visitors_page = require_ok(
+        h.service->list_scene_visitors(visitors_request), "active visitors");
+    CHECK(visitor_ids(visitors_page) == std::vector<sc::SceneVisitorGrantId>{grant_c});
+    visitors_request.state = sc::SceneVisitorState::expired;
+    visitors_page = require_ok(
+        h.service->list_scene_visitors(visitors_request), "expired visitors");
+    CHECK(visitor_ids(visitors_page) == std::vector<sc::SceneVisitorGrantId>{grant_b});
+    visitors_request.state = sc::SceneVisitorState::revoked;
+    visitors_page = require_ok(
+        h.service->list_scene_visitors(visitors_request), "revoked visitors");
+    REQUIRE(visitors_page.visitors.size() == 1);
+    CHECK(visitors_page.visitors[0].id == grant_a);
+    CHECK(visitors_page.visitors[0].revoked_at.has_value());
+
+    visitors_request.state = sc::SceneVisitorState::all;
+    visitors_request.principal = visitor_a;
+    visitors_page = require_ok(
+        h.service->list_scene_visitors(visitors_request), "visitor principal filter");
+    CHECK(visitor_ids(visitors_page) == sorted_grants({grant_a, grant_c}));
+    visitors_request.state = sc::SceneVisitorState::active;
+    visitors_page = require_ok(
+        h.service->list_scene_visitors(visitors_request), "visitor principal+state");
+    CHECK(visitor_ids(visitors_page) == std::vector<sc::SceneVisitorGrantId>{grant_c});
+
+    visitors_request.state = sc::SceneVisitorState::all;
+    visitors_request.principal.reset();
+    const auto all_grants = sorted_grants({grant_a, grant_b, grant_c});
+    visitors_request.limit = 1;
+    visitors_page = require_ok(
+        h.service->list_scene_visitors(visitors_request), "visitors page one");
+    REQUIRE(visitors_page.visitors.size() == 1);
+    CHECK(visitors_page.visitors[0].id == all_grants[0]);
+    CHECK(visitors_page.truncated);
+    visitors_request.after_grant = all_grants[0];
+    visitors_page = require_ok(
+        h.service->list_scene_visitors(visitors_request), "visitors page two");
+    REQUIRE(visitors_page.visitors.size() == 1);
+    CHECK(visitors_page.visitors[0].id == all_grants[1]);
+    CHECK(visitors_page.truncated);
+    visitors_request.after_grant = all_grants[1];
+    visitors_page = require_ok(
+        h.service->list_scene_visitors(visitors_request), "visitors page three");
+    REQUIRE(visitors_page.visitors.size() == 1);
+    CHECK(visitors_page.visitors[0].id == all_grants[2]);
+    CHECK_FALSE(visitors_page.truncated);
+    visitors_request.after_grant = all_grants[2];
+    visitors_page = require_ok(
+        h.service->list_scene_visitors(visitors_request), "visitors after end");
+    CHECK(visitors_page.visitors.empty());
+    CHECK_FALSE(visitors_page.truncated);
+
+    const auto outsider = h.new_principal();
+    CHECK(require_read_rejected(
+              h.service->list_scene_participants(
+                  scene_participant_list_request(h, outsider, scene_a)),
+              "outsider participants") == "scene.permission_denied");
+    CHECK(require_read_rejected(
+              h.service->list_scene_presence(
+                  scene_presence_list_request(h, outsider, scene_a)),
+              "outsider presence") == "scene.permission_denied");
+    CHECK(require_read_rejected(
+              h.service->list_scene_visitors(
+                  scene_visitor_list_request(h, outsider, scene_a)),
+              "outsider visitors") == "scene.permission_denied");
+
+    auto bad_participants = scene_participant_list_request(h, h.owner, scene_a);
+    bad_participants.limit = 0;
+    CHECK(require_read_rejected(h.service->list_scene_participants(bad_participants),
+                                "participants limit zero") == "cell.invalid_command");
+    bad_participants.limit = sc::max_scene_member_list_limit + 1;
+    CHECK(require_read_rejected(h.service->list_scene_participants(bad_participants),
+                                "participants limit big") == "cell.invalid_command");
+    bad_participants.limit = sc::default_scene_member_list_limit;
+    bad_participants.after_principal = PrincipalId{};
+    CHECK(require_read_rejected(h.service->list_scene_participants(bad_participants),
+                                "participants nil after") == "cell.invalid_command");
+    bad_participants.after_principal.reset();
+    bad_participants.reader = PrincipalId{};
+    CHECK(require_read_rejected(h.service->list_scene_participants(bad_participants),
+                                "participants nil reader") == "cell.invalid_command");
+
+    auto bad_presence = scene_presence_list_request(h, h.owner, scene_a);
+    bad_presence.limit = 0;
+    CHECK(require_read_rejected(h.service->list_scene_presence(bad_presence),
+                                "presence limit zero") == "cell.invalid_command");
+    bad_presence.limit = sc::max_scene_member_list_limit + 1;
+    CHECK(require_read_rejected(h.service->list_scene_presence(bad_presence),
+                                "presence limit big") == "cell.invalid_command");
+    bad_presence.limit = sc::default_scene_member_list_limit;
+    bad_presence.after_principal = PrincipalId{};
+    CHECK(require_read_rejected(h.service->list_scene_presence(bad_presence),
+                                "presence nil after") == "cell.invalid_command");
+    bad_presence.after_principal.reset();
+    bad_presence.reader = PrincipalId{};
+    CHECK(require_read_rejected(h.service->list_scene_presence(bad_presence),
+                                "presence nil reader") == "cell.invalid_command");
+
+    auto bad_visitors = scene_visitor_list_request(h, h.owner, scene_a);
+    bad_visitors.limit = 0;
+    CHECK(require_read_rejected(h.service->list_scene_visitors(bad_visitors),
+                                "visitors limit zero") == "cell.invalid_command");
+    bad_visitors.limit = sc::max_scene_member_list_limit + 1;
+    CHECK(require_read_rejected(h.service->list_scene_visitors(bad_visitors),
+                                "visitors limit big") == "cell.invalid_command");
+    bad_visitors.limit = sc::default_scene_member_list_limit;
+    bad_visitors.after_grant = sc::SceneVisitorGrantId{};
+    CHECK(require_read_rejected(h.service->list_scene_visitors(bad_visitors),
+                                "visitors nil after") == "cell.invalid_command");
+    bad_visitors.after_grant.reset();
+    bad_visitors.state = static_cast<sc::SceneVisitorState>(0);
+    CHECK(require_read_rejected(h.service->list_scene_visitors(bad_visitors),
+                                "visitors bad state") == "cell.invalid_command");
+    bad_visitors.state = sc::SceneVisitorState::all;
+    bad_visitors.principal = PrincipalId{};
+    CHECK(require_read_rejected(h.service->list_scene_visitors(bad_visitors),
+                                "visitors nil principal") == "cell.invalid_command");
+    bad_visitors.principal.reset();
+    bad_visitors.reader = PrincipalId{};
+    CHECK(require_read_rejected(h.service->list_scene_visitors(bad_visitors),
+                                "visitors nil reader") == "cell.invalid_command");
 }

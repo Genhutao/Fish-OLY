@@ -477,6 +477,58 @@ TEST_CASE("World PG HTTP runs role grant delegation revoke and lifecycle flow",
                         {"remaining_delegation", "remaining"}) == 0);
     const auto grants_two = body_at(api.get(api.world_path("/grants"), "world-member-read"), 200);
     CHECK(grants_two.at("grants").as_array().size() == 2);
+    {
+        CHECK_FALSE(grants_two.at("truncated").as_bool());
+        const auto by_principal = body_at(
+            api.get(api.world_path("/grants?principal=") + api.member.str() +
+                    "&role=editor&state=active"),
+            200);
+        REQUIRE(by_principal.at("grants").as_array().size() == 1);
+        CHECK(jstr(by_principal.at("grants").as_array()[0].as_object().at("grant")) ==
+              member_grant_id);
+        CHECK_FALSE(by_principal.at("truncated").as_bool());
+        const auto by_role = body_at(api.get(api.world_path("/grants?role=editor")), 200);
+        CHECK(by_role.at("grants").as_array().size() == 2);
+        const auto no_match = body_at(
+            api.get(api.world_path("/grants?principal=") + api.member.str() +
+                    "&role=reader"),
+            200);
+        CHECK(no_match.at("grants").as_array().empty());
+        const auto first_page = body_at(api.get(api.world_path("/grants?limit=1")), 200);
+        REQUIRE(first_page.at("grants").as_array().size() == 1);
+        CHECK(first_page.at("truncated").as_bool());
+        const auto first_grant =
+            jstr(first_page.at("grants").as_array()[0].as_object().at("grant"));
+        const auto second_page = body_at(
+            api.get(api.world_path("/grants?limit=1&after_grant=") + first_grant), 200);
+        REQUIRE(second_page.at("grants").as_array().size() == 1);
+        CHECK_FALSE(second_page.at("truncated").as_bool());
+        const auto after_end = body_at(
+            api.get(api.world_path("/grants?after_grant=") +
+                    jstr(second_page.at("grants").as_array()[0].as_object().at("grant"))),
+            200);
+        CHECK(after_end.at("grants").as_array().empty());
+        CHECK_FALSE(after_end.at("truncated").as_bool());
+        require_error(api.get(api.world_path("/grants?limit=0")), 400, "validation_failed");
+        require_error(api.get(api.world_path("/grants?limit=257")), 400, "validation_failed");
+        require_error(api.get(api.world_path("/grants?after_grant=not-a-ulid")), 400,
+                      "validation_failed");
+        require_error(api.get(api.world_path(
+                          "/grants?after_grant=00000000000000000000000000")),
+                      400, "validation_failed");
+        require_error(api.get(api.world_path("/grants?state=paused")), 400,
+                      "validation_failed");
+        require_error(api.get(api.world_path("/grants?state=")), 400, "validation_failed");
+        require_error(api.get(api.world_path("/grants?principal=nope")), 400,
+                      "validation_failed");
+        require_error(api.get(api.world_path(
+                          "/grants?principal=00000000000000000000000000")),
+                      400, "validation_failed");
+        require_error(api.get(api.world_path("/grants?role=Bad")), 400,
+                      "validation_failed");
+        require_error(api.get(api.world_path("/grants?role=owner")), 400,
+                      "validation_failed");
+    }
     const auto member_world = body_at(api.get(api.world_path(), "world-member-read"), 200);
     CHECK(number(member_world.at("permissions")) ==
           static_cast<std::int64_t>(editor_perms));
@@ -515,6 +567,33 @@ TEST_CASE("World PG HTTP runs role grant delegation revoke and lifecycle flow",
                         {"role_revision", "revision"}) == 1);
 
     // Restart with a fresh Server/gateway/service over the same DB and config dir.
+    {
+        const auto editor_page = body_at(
+            api.get(api.world_path("/roles?limit=1")), 200);
+        REQUIRE(editor_page.at("roles").as_array().size() == 1);
+        CHECK(jstr(editor_page.at("roles").as_array()[0].as_object().at("role")) == "editor");
+        CHECK(editor_page.at("truncated").as_bool());
+        const auto reader_page = body_at(
+            api.get(api.world_path("/roles?limit=1&after_role=editor")), 200);
+        REQUIRE(reader_page.at("roles").as_array().size() == 1);
+        CHECK(jstr(reader_page.at("roles").as_array()[0].as_object().at("role")) == "reader");
+        CHECK_FALSE(reader_page.at("truncated").as_bool());
+        const auto end_page = body_at(
+            api.get(api.world_path("/roles?after_role=reader")), 200);
+        CHECK(end_page.at("roles").as_array().empty());
+        CHECK_FALSE(end_page.at("truncated").as_bool());
+        const auto all_roles = body_at(api.get(api.world_path("/roles")), 200);
+        CHECK(all_roles.at("roles").as_array().size() == 2);
+        CHECK_FALSE(all_roles.at("truncated").as_bool());
+        require_error(api.get(api.world_path("/roles?limit=0")), 400, "validation_failed");
+        require_error(api.get(api.world_path("/roles?limit=257")), 400, "validation_failed");
+        require_error(api.get(api.world_path("/roles?after_role=Bad")), 400,
+                      "validation_failed");
+        require_error(api.get(api.world_path("/roles?after_role=owner")), 400,
+                      "validation_failed");
+        require_error(api.get(api.world_path("/roles?after_role=")), 400,
+                      "validation_failed");
+    }
     const auto roles_before_restart = body_at(api.get(api.world_path("/roles")), 200);
     const auto grants_before_restart = body_at(api.get(api.world_path("/grants")), 200);
     api.stop();
@@ -553,7 +632,25 @@ TEST_CASE("World PG HTTP runs role grant delegation revoke and lifecycle flow",
                   "world.permission_denied");
     require_error(api.get(api.world_path(), "world-writer-read"), 403,
                   "world.permission_denied");
-    CHECK(body_at(api.get(api.world_path("/grants")), 200).at("grants").as_array().empty());
+    const auto revoked_grants = body_at(api.get(api.world_path("/grants")), 200);
+    CHECK_FALSE(revoked_grants.at("truncated").as_bool());
+    const auto revoked_rows = revoked_grants.at("grants").as_array();
+    REQUIRE(revoked_rows.size() == 2);
+    for (const auto& row : revoked_rows) {
+        const auto& object = row.as_object();
+        CHECK(number(object.at("revoked_at_ms")) > 0);
+        CHECK(number(object.at("effective_permissions")) == 0);
+    }
+    CHECK(body_at(api.get(api.world_path("/grants?state=active")), 200)
+              .at("grants")
+              .as_array()
+              .empty());
+    const auto revoked_only =
+        body_at(api.get(api.world_path("/grants?state=revoked")), 200);
+    CHECK(revoked_only.at("grants").as_array().size() == 2);
+    const auto expired_only =
+        body_at(api.get(api.world_path("/grants?state=expired")), 200);
+    CHECK(expired_only.at("grants").as_array().empty());
     const auto replayed_revoke = body_at(
         api.post(api.world_path("/grants/" + writer_grant_id + "/revoke"), revoke_request),
         200);

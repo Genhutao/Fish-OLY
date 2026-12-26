@@ -1126,9 +1126,17 @@ TEST_CASE("F4+ entitlement HTTP role binding translates to world role grants",
     CHECK(number(applied_cancel.at("applied")) == 2);
     CHECK(number(applied_cancel.at("blocked")) == 0);
     CHECK(number(api.budget_root(unit, 1).at("limit")) == 0);
-    // The revoked grant leaves the active grant listing; the stored row keeps its
-    // one-way revocation timestamp.
-    CHECK(api.world_grants(world_a).empty());
+    // The default grant listing includes the revoked row with zero effective
+    // permissions while active filtering hides it; the row keeps its one-way
+    // revocation timestamp.
+    {
+        const auto grants = api.world_grants(world_a);
+        REQUIRE(grants.size() == 1);
+        const auto& grant = grants[0].as_object();
+        CHECK(jstr(grant.at("grant")) == expected_grant_id.str());
+        CHECK(number(grant.at("revoked_at_ms")) > 0);
+        CHECK(number(grant.at("effective_permissions")) == 0);
+    }
     {
         world_pg::Args args;
         args.id(api.tenant);

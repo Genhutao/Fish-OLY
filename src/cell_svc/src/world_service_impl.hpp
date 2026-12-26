@@ -82,10 +82,10 @@ Result<world::WorldView> read_world(cell::PostgresCellStore& store,
                                     const WorldReadRequest& request);
 Result<world::WorldPage> list_worlds(cell::PostgresCellStore& store,
                                      const ListWorldsRequest& request);
-Result<std::vector<world::RoleView>> read_world_roles(cell::PostgresCellStore& store,
-                                                      const WorldReadRequest& request);
-Result<std::vector<world::GrantView>> read_world_grants(cell::PostgresCellStore& store,
-                                                        const WorldReadRequest& request);
+Result<world::RolePage> read_world_roles(cell::PostgresCellStore& store,
+                                         const ListWorldRolesRequest& request);
+Result<world::GrantPage> read_world_grants(cell::PostgresCellStore& store,
+                                           const ListWorldGrantsRequest& request);
 
 // F2 scene control-plane commands ride the world control stream and reuse the
 // shared driver above.
@@ -133,12 +133,12 @@ Result<scene::SceneView> read_scene(cell::PostgresCellStore& store,
                                     const SceneReadRequest& request);
 Result<scene::ScenePage> read_scenes(cell::PostgresCellStore& store,
                                      const SceneListRequest& request);
-Result<std::vector<scene::SceneParticipantView>> read_scene_participants(
-    cell::PostgresCellStore& store, const SceneReadRequest& request);
-Result<std::vector<scene::ScenePresenceView>> read_scene_presence(
-    cell::PostgresCellStore& store, const SceneReadRequest& request);
-Result<std::vector<scene::SceneVisitorGrantView>> read_scene_visitors(
-    cell::PostgresCellStore& store, const SceneReadRequest& request);
+Result<scene::SceneParticipantPage> read_scene_participants(
+    cell::PostgresCellStore& store, const SceneParticipantListRequest& request);
+Result<scene::ScenePresencePage> read_scene_presence(
+    cell::PostgresCellStore& store, const ScenePresenceListRequest& request);
+Result<scene::SceneVisitorPage> read_scene_visitors(
+    cell::PostgresCellStore& store, const SceneVisitorListRequest& request);
 Result<scene::SceneMessagePage> read_scene_messages(cell::PostgresCellStore& store,
                                                     const SceneMessageReadRequest& request);
 Result<scene::SceneRetentionPolicyView> read_scene_retention(

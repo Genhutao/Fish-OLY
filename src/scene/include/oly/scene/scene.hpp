@@ -95,6 +95,37 @@ struct SceneVisitorGrantView {
     friend bool operator==(const SceneVisitorGrantView&, const SceneVisitorGrantView&) = default;
 };
 
+// Visitor grant filter for listing: active = not revoked and not expired at the
+// database clock, expired = not revoked and expires_at <= now, revoked = revoked
+// (regardless of expiry), all = every grant including revoked rows.
+enum class SceneVisitorState : std::uint8_t { active = 1, expired = 2, revoked = 3, all = 4 };
+const char* scene_visitor_state_name(SceneVisitorState state) noexcept;
+std::optional<SceneVisitorState> scene_visitor_state_from_name(
+    std::string_view name) noexcept;
+inline constexpr bool valid_scene_visitor_state(SceneVisitorState state) noexcept {
+    const auto raw = static_cast<std::uint8_t>(state);
+    return raw >= static_cast<std::uint8_t>(SceneVisitorState::active) &&
+           raw <= static_cast<std::uint8_t>(SceneVisitorState::all);
+}
+
+struct SceneParticipantPage {
+    std::vector<SceneParticipantView> participants;
+    bool truncated{};
+    friend bool operator==(const SceneParticipantPage&, const SceneParticipantPage&) = default;
+};
+
+struct ScenePresencePage {
+    std::vector<ScenePresenceView> presence;
+    bool truncated{};
+    friend bool operator==(const ScenePresencePage&, const ScenePresencePage&) = default;
+};
+
+struct SceneVisitorPage {
+    std::vector<SceneVisitorGrantView> visitors;
+    bool truncated{};
+    friend bool operator==(const SceneVisitorPage&, const SceneVisitorPage&) = default;
+};
+
 // Effective visibility computed at read time from the latest moderation decision
 // and the current retention policy; never materialized onto the immutable message row.
 enum class SceneMessageState : std::uint8_t { visible = 1, hidden = 2, expired = 3 };

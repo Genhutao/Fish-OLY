@@ -708,6 +708,30 @@ TEST_CASE("Scene PG HTTP enforces scopes and runs control data-plane and message
 
     const auto participants_body = body_at(api.get(api.scene_path(scene_a, "/participants")), 200);
     CHECK(jstr(participants_body.at("scene")) == scene_a.str());
+    CHECK_FALSE(participants_body.at("truncated").as_bool());
+    const auto participants_page =
+        body_at(api.get(api.scene_path(scene_a, "/participants?limit=1")), 200);
+    REQUIRE(participants_page.at("participants").as_array().size() == 1);
+    CHECK_FALSE(participants_page.at("truncated").as_bool());
+    const auto participants_after_owner = body_at(
+        api.get(api.scene_path(scene_a, "/participants?after_principal=") +
+                api.owner.str()),
+        200);
+    CHECK(participants_after_owner.at("participants").as_array().empty());
+    CHECK_FALSE(participants_after_owner.at("truncated").as_bool());
+    require_error_contains(
+        api.get(api.scene_path(scene_a, "/participants?limit=0")), 400,
+        {"validation_failed"});
+    require_error_contains(
+        api.get(api.scene_path(scene_a, "/participants?limit=1025")), 400,
+        {"validation_failed"});
+    require_error_contains(
+        api.get(api.scene_path(scene_a, "/participants?after_principal=bad")), 400,
+        {"validation_failed"});
+    require_error_contains(
+        api.get(api.scene_path(
+            scene_a, "/participants?after_principal=00000000000000000000000000")),
+        400, {"validation_failed"});
     const auto& participants = participants_body.at("participants").as_array();
     const auto* owner_participant =
         find_json_object(participants, "principal", api.owner.str());
@@ -721,6 +745,24 @@ TEST_CASE("Scene PG HTTP enforces scopes and runs control data-plane and message
 
     const auto presence_body = body_at(api.get(api.scene_path(scene_a, "/presence")), 200);
     CHECK(jstr(presence_body.at("scene")) == scene_a.str());
+    CHECK_FALSE(presence_body.at("truncated").as_bool());
+    const auto presence_page =
+        body_at(api.get(api.scene_path(scene_a, "/presence?limit=1")), 200);
+    REQUIRE(presence_page.at("presence").as_array().size() == 1);
+    CHECK_FALSE(presence_page.at("truncated").as_bool());
+    const auto presence_after_owner = body_at(
+        api.get(api.scene_path(scene_a, "/presence?after_principal=") + api.owner.str()),
+        200);
+    CHECK(presence_after_owner.at("presence").as_array().empty());
+    require_error_contains(
+        api.get(api.scene_path(scene_a, "/presence?limit=0")), 400,
+        {"validation_failed"});
+    require_error_contains(
+        api.get(api.scene_path(scene_a, "/presence?limit=1025")), 400,
+        {"validation_failed"});
+    require_error_contains(
+        api.get(api.scene_path(scene_a, "/presence?after_principal=bad")), 400,
+        {"validation_failed"});
     const auto& presences = presence_body.at("presence").as_array();
     REQUIRE(presences.size() == 1);
     CHECK(jstr(presences[0].as_object().at("principal")) == api.owner.str());
@@ -902,7 +944,7 @@ TEST_CASE("Scene PG HTTP isolates visitors enforces permissions expiry and revoc
     CHECK(jstr(view_item.at("issued_by")) == api.owner.str());
     CHECK(number(view_item.at("issued_at_ms")) > 0);
     CHECK(null_or_absent(view_item, "expires_at_ms"));
-    CHECK(null_or_absent(view_item, "revoked_at_ms"));
+    CHECK_FALSE(visitors_body.at("truncated").as_bool());
 
     const auto visitor_scene = body_at(api.get(api.scene_path(scene_a), "scene-visitor-read"), 200);
     require_scene_object(visitor_scene, tenant_str, world_str, scene_a.str(), "Scene A", 8,
@@ -963,6 +1005,50 @@ TEST_CASE("Scene PG HTTP isolates visitors enforces permissions expiry and revoc
     CHECK_FALSE(guest_left.at("replayed").as_bool());
 
     cell_pg::sql(pg->conn, "SELECT pg_sleep(0.65)");
+    {
+        const auto active_visitors =
+            body_at(api.get(api.scene_path(scene_a, "/visitors?state=active")), 200);
+        REQUIRE(active_visitors.at("visitors").as_array().size() == 1);
+        CHECK(jstr(active_visitors.at("visitors").as_array()[0].as_object().at("grant")) ==
+              view_grant_id);
+        const auto expired_visitors =
+            body_at(api.get(api.scene_path(scene_a, "/visitors?state=expired")), 200);
+        REQUIRE(expired_visitors.at("visitors").as_array().size() == 1);
+        CHECK(jstr(expired_visitors.at("visitors").as_array()[0].as_object().at("grant")) ==
+              guest_grant_id);
+        const auto by_principal = body_at(
+            api.get(api.scene_path(scene_a, "/visitors?principal=") + api.guest.str()), 200);
+        REQUIRE(by_principal.at("visitors").as_array().size() == 1);
+        CHECK(jstr(by_principal.at("visitors").as_array()[0].as_object().at("grant")) ==
+              guest_grant_id);
+        CHECK_FALSE(by_principal.at("truncated").as_bool());
+        const auto first_page =
+            body_at(api.get(api.scene_path(scene_a, "/visitors?limit=1")), 200);
+        REQUIRE(first_page.at("visitors").as_array().size() == 1);
+        CHECK(first_page.at("truncated").as_bool());
+        const auto first_grant =
+            jstr(first_page.at("visitors").as_array()[0].as_object().at("grant"));
+        const auto second_page = body_at(
+            api.get(api.scene_path(scene_a, "/visitors?limit=1&after_grant=") + first_grant),
+            200);
+        REQUIRE(second_page.at("visitors").as_array().size() == 1);
+        CHECK_FALSE(second_page.at("truncated").as_bool());
+        require_error_contains(
+            api.get(api.scene_path(scene_a, "/visitors?limit=0")), 400,
+            {"validation_failed"});
+        require_error_contains(
+            api.get(api.scene_path(scene_a, "/visitors?limit=1025")), 400,
+            {"validation_failed"});
+        require_error_contains(
+            api.get(api.scene_path(scene_a, "/visitors?after_grant=bad")), 400,
+            {"validation_failed"});
+        require_error_contains(
+            api.get(api.scene_path(scene_a, "/visitors?state=paused")), 400,
+            {"validation_failed"});
+        require_error_contains(
+            api.get(api.scene_path(scene_a, "/visitors?principal=bad")), 400,
+            {"validation_failed"});
+    }
     require_permission_denied(api.get(api.scene_path(scene_a), "scene-guest-read"));
     require_permission_denied(
         api.post(api.scene_path(scene_a, "/enter"),
@@ -996,7 +1082,17 @@ TEST_CASE("Scene PG HTTP isolates visitors enforces permissions expiry and revoc
         "SELECT count(*) FROM oly_cell.scene_visitor_grants "
         "WHERE tenant_id = $1 AND world_id = $2 AND grant_id = $3 "
         "AND revoked_at_ms IS NOT NULL", grant_args) == 1);
-    (void)guest_grant_id;
+    {
+        const auto revoked_only =
+            body_at(api.get(api.scene_path(scene_a, "/visitors?state=revoked")), 200);
+        REQUIRE(revoked_only.at("visitors").as_array().size() == 1);
+        const auto& object = revoked_only.at("visitors").as_array()[0].as_object();
+        CHECK(jstr(object.at("grant")) == view_grant_id);
+        CHECK(number(object.at("revoked_at_ms")) > 0);
+        const auto all_after =
+            body_at(api.get(api.scene_path(scene_a, "/visitors")), 200);
+        CHECK(all_after.at("visitors").as_array().size() == 2);
+    }
 }
 
 TEST_CASE("Scene PG HTTP hides expired presence and rejects heartbeat until re-enter",

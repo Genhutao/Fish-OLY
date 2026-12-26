@@ -108,6 +108,29 @@ struct SceneListRequest {
     std::optional<cell::Lifecycle> lifecycle;
 };
 
+struct SceneParticipantListRequest {
+    scene::SceneKey key;
+    PrincipalId reader;
+    std::uint32_t limit{scene::default_scene_member_list_limit};
+    std::optional<PrincipalId> after_principal;
+};
+
+struct ScenePresenceListRequest {
+    scene::SceneKey key;
+    PrincipalId reader;
+    std::uint32_t limit{scene::default_scene_member_list_limit};
+    std::optional<PrincipalId> after_principal;
+};
+
+struct SceneVisitorListRequest {
+    scene::SceneKey key;
+    PrincipalId reader;
+    std::uint32_t limit{scene::default_scene_member_list_limit};
+    std::optional<scene::SceneVisitorGrantId> after_grant;
+    scene::SceneVisitorState state{scene::SceneVisitorState::all};
+    std::optional<PrincipalId> principal;
+};
+
 struct SceneMessageReadRequest {
     scene::SceneKey key;
     PrincipalId reader;

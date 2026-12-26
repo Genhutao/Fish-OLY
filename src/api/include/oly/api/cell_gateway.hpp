@@ -226,6 +226,23 @@ struct CellWorldListRequest {
     std::optional<oly::PrincipalId> created_by;
 };
 
+struct CellWorldRoleListRequest {
+    world::WorldKey world;
+    oly::PrincipalId reader;
+    std::uint32_t limit{world::default_world_role_list_limit};
+    std::optional<std::string> after_role;
+};
+
+struct CellWorldGrantListRequest {
+    world::WorldKey world;
+    oly::PrincipalId reader;
+    std::uint32_t limit{world::default_world_grant_list_limit};
+    std::optional<world::GrantId> after_grant;
+    world::GrantState state{world::GrantState::all};
+    std::optional<oly::PrincipalId> principal;
+    std::optional<std::string> role_name;
+};
+
 // ── F2 scene / co-presence slice ─────────────────────────────────────────
 // Scene control-plane commands ride the world control stream and reuse the world
 // command result/receipt/UnknownCommit envelope. Data-plane writes return scene/store
@@ -287,6 +304,29 @@ struct CellSceneListRequest {
     std::uint32_t limit{scene::default_scene_list_limit};
     std::optional<scene::SceneId> after_scene;
     std::optional<cell::Lifecycle> lifecycle;
+};
+
+struct CellSceneParticipantListRequest {
+    scene::SceneKey key;
+    oly::PrincipalId reader;
+    std::uint32_t limit{scene::default_scene_member_list_limit};
+    std::optional<oly::PrincipalId> after_principal;
+};
+
+struct CellScenePresenceListRequest {
+    scene::SceneKey key;
+    oly::PrincipalId reader;
+    std::uint32_t limit{scene::default_scene_member_list_limit};
+    std::optional<oly::PrincipalId> after_principal;
+};
+
+struct CellSceneVisitorListRequest {
+    scene::SceneKey key;
+    oly::PrincipalId reader;
+    std::uint32_t limit{scene::default_scene_member_list_limit};
+    std::optional<scene::SceneVisitorGrantId> after_grant;
+    scene::SceneVisitorState state{scene::SceneVisitorState::all};
+    std::optional<oly::PrincipalId> principal;
 };
 
 struct CellSceneMessageReadRequest {
@@ -1265,10 +1305,10 @@ public:
     virtual Result<world::WorldPage> list_worlds(const CellWorldListRequest&) {
         return unexpected(err("cell.unsupported", "world listing is not supported"));
     }
-    virtual Result<std::vector<world::RoleView>> list_world_roles(const CellWorldReadRequest&) {
+    virtual Result<world::RolePage> list_world_roles(const CellWorldRoleListRequest&) {
         return unexpected(err("cell.unsupported", "world role listing is not supported"));
     }
-    virtual Result<std::vector<world::GrantView>> list_world_grants(const CellWorldReadRequest&) {
+    virtual Result<world::GrantPage> list_world_grants(const CellWorldGrantListRequest&) {
         return unexpected(err("cell.unsupported", "world grant listing is not supported"));
     }
     virtual Result<CellAuthority> authority(const cell::StreamKey& stream,
@@ -1320,16 +1360,16 @@ public:
     virtual Result<scene::ScenePage> list_scenes(const CellSceneListRequest&) {
         return unexpected(err("cell.unsupported", "scene listing is not supported"));
     }
-    virtual Result<std::vector<scene::SceneParticipantView>> list_scene_participants(
-        const CellSceneReadRequest&) {
+    virtual Result<scene::SceneParticipantPage> list_scene_participants(
+        const CellSceneParticipantListRequest&) {
         return unexpected(err("cell.unsupported", "scene participant listing is not supported"));
     }
-    virtual Result<std::vector<scene::ScenePresenceView>> list_scene_presence(
-        const CellSceneReadRequest&) {
+    virtual Result<scene::ScenePresencePage> list_scene_presence(
+        const CellScenePresenceListRequest&) {
         return unexpected(err("cell.unsupported", "scene presence listing is not supported"));
     }
-    virtual Result<std::vector<scene::SceneVisitorGrantView>> list_scene_visitors(
-        const CellSceneReadRequest&) {
+    virtual Result<scene::SceneVisitorPage> list_scene_visitors(
+        const CellSceneVisitorListRequest&) {
         return unexpected(err("cell.unsupported", "scene visitor listing is not supported"));
     }
     virtual Result<scene::SceneMessagePage> list_scene_messages(

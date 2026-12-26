@@ -33,6 +33,10 @@ inline constexpr std::size_t max_scene_message_body_bytes = 16 * 1024;
 inline constexpr std::size_t max_scene_list_rows = 1024;
 inline constexpr std::uint32_t default_scene_list_limit = 64;
 inline constexpr std::uint32_t max_scene_list_limit = max_scene_list_rows;
+// Bounded keyset pages for scene roster sub-resources (participants, presence,
+// visitor grants), keyed by principal_id or grant_id.
+inline constexpr std::uint32_t default_scene_member_list_limit = 64;
+inline constexpr std::uint32_t max_scene_member_list_limit = max_scene_list_rows;
 inline constexpr std::uint32_t max_scene_message_page_rows = 256;
 inline constexpr std::uint32_t max_scene_message_page_bytes = 256 * 1024;
 // Scene message governance: 0 disables retention expiry; explicit TTL leases

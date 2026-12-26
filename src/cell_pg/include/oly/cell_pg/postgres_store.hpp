@@ -400,10 +400,8 @@ public:
     Result<world::WorldView> read_world(const world::WorldKey& key,
                                         PrincipalId reader) override;
     Result<world::WorldPage> list_worlds(const world::WorldListRequest& request) override;
-    Result<std::vector<world::RoleView>> list_world_roles(const world::WorldKey& key,
-                                                          PrincipalId reader) override;
-    Result<std::vector<world::GrantView>> list_world_grants(const world::WorldKey& key,
-                                                             PrincipalId reader) override;
+    Result<world::RolePage> list_world_roles(const world::RoleListRequest& request) override;
+    Result<world::GrantPage> list_world_grants(const world::GrantListRequest& request) override;
 
     // Scene / co-presence store (migration 0018). Control-plane mutations ride
     // world_commit; data-plane writes validate the world partition ACTIVE(epoch)
@@ -421,12 +419,12 @@ public:
     Result<scene::SceneView> get_scene(const scene::SceneKey& key,
                                        PrincipalId reader) override;
     Result<scene::ScenePage> list_scenes(const scene::SceneListRequest& request) override;
-    Result<std::vector<scene::SceneParticipantView>> list_scene_participants(
-        const scene::SceneKey& key, PrincipalId reader) override;
-    Result<std::vector<scene::ScenePresenceView>> list_scene_presence(
-        const scene::SceneKey& key, PrincipalId reader) override;
-    Result<std::vector<scene::SceneVisitorGrantView>> list_scene_visitors(
-        const scene::SceneKey& key, PrincipalId reader) override;
+    Result<scene::SceneParticipantPage> list_scene_participants(
+        const scene::SceneParticipantListRequest& request) override;
+    Result<scene::ScenePresencePage> list_scene_presence(
+        const scene::ScenePresenceListRequest& request) override;
+    Result<scene::SceneVisitorPage> list_scene_visitors(
+        const scene::SceneVisitorListRequest& request) override;
     Result<scene::SceneMessagePage> list_scene_messages(
         const scene::SceneKey& key, PrincipalId reader, std::uint64_t after_seq,
         std::uint32_t limit, std::uint32_t max_bytes, bool include_hidden) override;

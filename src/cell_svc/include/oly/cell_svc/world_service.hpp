@@ -114,4 +114,21 @@ struct ListWorldsRequest {
     std::optional<oly::PrincipalId> created_by;
 };
 
+struct ListWorldRolesRequest {
+    world::WorldKey world;
+    oly::PrincipalId reader;
+    std::uint32_t limit{world::default_world_role_list_limit};
+    std::optional<std::string> after_role;
+};
+
+struct ListWorldGrantsRequest {
+    world::WorldKey world;
+    oly::PrincipalId reader;
+    std::uint32_t limit{world::default_world_grant_list_limit};
+    std::optional<world::GrantId> after_grant;
+    world::GrantState state{world::GrantState::all};
+    std::optional<oly::PrincipalId> principal;
+    std::optional<std::string> role_name;
+};
+
 } // namespace oly::cell_svc

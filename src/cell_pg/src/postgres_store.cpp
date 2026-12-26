@@ -11315,10 +11315,13 @@ Result<world::WorldPage> PostgresCellStore::list_worlds(
     return page;
 }
 
-Result<std::vector<world::RoleView>> PostgresCellStore::list_world_roles(
-    const world::WorldKey& key, PrincipalId reader) {
-    if (key.tenant.is_nil() || key.world.is_nil() || reader.is_nil()) {
-        return unexpected(err("cell.invalid_command", "invalid world read scope"));
+Result<world::RolePage> PostgresCellStore::list_world_roles(
+    const world::RoleListRequest& request) {
+    if (request.key.tenant.is_nil() || request.key.world.is_nil() ||
+        request.reader.is_nil() || request.limit == 0 ||
+        request.limit > world::max_world_role_list_limit ||
+        (request.after_role && !world::valid_role_name(*request.after_role))) {
+        return unexpected(err("world.invalid_command", "invalid world role list request"));
     }
 
     auto lease = impl_->acquire();
@@ -11332,7 +11335,7 @@ Result<std::vector<world::RoleView>> PostgresCellStore::list_world_roles(
         if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(begin.error());
     }
-    const auto fail = [&](Error error) -> Result<std::vector<world::RoleView>> {
+    const auto fail = [&](Error error) -> Result<world::RolePage> {
         abort_transaction(conn);
         if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(std::move(error));
@@ -11342,26 +11345,33 @@ Result<std::vector<world::RoleView>> PostgresCellStore::list_world_roles(
     if (!schema) return fail(schema.error());
     auto now = read_db_wall_ms(conn);
     if (!now) return fail(now.error());
-    auto permissions = require_world_read_access(conn, key, reader, UnixMillis{*now});
+    auto permissions = require_world_read_access(
+        conn, request.key, request.reader, UnixMillis{*now});
     if (!permissions) return fail(permissions.error());
 
     Params params;
-    params.add_id(key.tenant);
-    params.add_id(key.world);
+    params.add_id(request.key.tenant);
+    params.add_id(request.key.world);
+    if (request.after_role) params.add(std::string{*request.after_role});
+    else params.add_null();
+    params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
     auto rows = exec_params(conn,
         "SELECT DISTINCT ON (role_name) role_name, revision, permissions, "
         "max_delegation_depth, created_at_ms, created_by FROM oly_cell.world_roles "
         "WHERE tenant_id = $1 AND world_id = $2 "
-        "ORDER BY role_name, revision DESC LIMIT 1025", params);
+        "AND ($3::text IS NULL OR role_name > $3::text) "
+        "ORDER BY role_name, revision DESC LIMIT $4", params);
     if (!rows) return fail(rows.error());
 
-    std::vector<world::RoleView> out;
     const int count = PQntuples(*rows);
-    if (count > static_cast<int>(max_world_read_rows)) {
-        return fail(err("world.read_limit_exceeded", "world roles exceed read bound"));
+    if (count > static_cast<int>(request.limit) + 1) {
+        return fail(err("cell.storage_corrupt", "world role page exceeds lookahead"));
     }
-    out.reserve(static_cast<std::size_t>(count));
-    for (int i = 0; i < count; ++i) {
+    world::RolePage page;
+    page.truncated = count > static_cast<int>(request.limit);
+    const int take = page.truncated ? static_cast<int>(request.limit) : count;
+    page.roles.reserve(static_cast<std::size_t>(take));
+    for (int i = 0; i < take; ++i) {
         const std::string name = text_at(rows->get(), i, 0);
         auto revision = i64_at(rows->get(), i, 1);
         auto role_permissions = i64_at(rows->get(), i, 2);
@@ -11386,6 +11396,9 @@ Result<std::vector<world::RoleView>> PostgresCellStore::list_world_roles(
             *created < 0 || created_by->is_nil()) {
             return fail(err("cell.storage_corrupt", "invalid world role row"));
         }
+        if (!page.roles.empty() && !(page.roles.back().policy.name < name)) {
+            return fail(err("cell.storage_corrupt", "world role page is not ordered"));
+        }
         world::RoleView view;
         view.policy.name = name;
         view.policy.revision = static_cast<std::uint32_t>(*revision);
@@ -11393,21 +11406,23 @@ Result<std::vector<world::RoleView>> PostgresCellStore::list_world_roles(
         view.policy.max_delegation_depth = static_cast<std::uint8_t>(*depth);
         view.created_at = UnixMillis{*created};
         view.created_by = *created_by;
-        out.push_back(std::move(view));
+        page.roles.push_back(std::move(view));
     }
-    std::sort(out.begin(), out.end(), [](const world::RoleView& a, const world::RoleView& b) {
-        return a.policy.name < b.policy.name;
-    });
-
     auto finished = finish_read_transaction(conn);
     if (!finished) return fail(finished.error());
-    return out;
+    return page;
 }
 
-Result<std::vector<world::GrantView>> PostgresCellStore::list_world_grants(
-    const world::WorldKey& key, PrincipalId reader) {
-    if (key.tenant.is_nil() || key.world.is_nil() || reader.is_nil()) {
-        return unexpected(err("cell.invalid_command", "invalid world read scope"));
+Result<world::GrantPage> PostgresCellStore::list_world_grants(
+    const world::GrantListRequest& request) {
+    if (request.key.tenant.is_nil() || request.key.world.is_nil() ||
+        request.reader.is_nil() || request.limit == 0 ||
+        request.limit > world::max_world_grant_list_limit ||
+        (request.after_grant && request.after_grant->is_nil()) ||
+        !world::valid_grant_state(request.state) ||
+        (request.principal && request.principal->is_nil()) ||
+        (request.role_name && !world::valid_role_name(*request.role_name))) {
+        return unexpected(err("world.invalid_command", "invalid world grant list request"));
     }
 
     auto lease = impl_->acquire();
@@ -11421,7 +11436,7 @@ Result<std::vector<world::GrantView>> PostgresCellStore::list_world_grants(
         if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(begin.error());
     }
-    const auto fail = [&](Error error) -> Result<std::vector<world::GrantView>> {
+    const auto fail = [&](Error error) -> Result<world::GrantPage> {
         abort_transaction(conn);
         if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(std::move(error));
@@ -11431,12 +11446,22 @@ Result<std::vector<world::GrantView>> PostgresCellStore::list_world_grants(
     if (!schema) return fail(schema.error());
     auto now = read_db_wall_ms(conn);
     if (!now) return fail(now.error());
-    auto permissions = require_world_read_access(conn, key, reader, UnixMillis{*now});
+    auto permissions = require_world_read_access(
+        conn, request.key, request.reader, UnixMillis{*now});
     if (!permissions) return fail(permissions.error());
 
     Params params;
-    params.add_id(key.tenant);
-    params.add_id(key.world);
+    params.add_id(request.key.tenant);
+    params.add_id(request.key.world);
+    if (request.after_grant) params.add_id(*request.after_grant);
+    else params.add_null();
+    params.add(std::string{world::grant_state_name(request.state)});
+    if (request.principal) params.add_id(*request.principal);
+    else params.add_null();
+    params.add_i64(*now);
+    if (request.role_name) params.add(std::string{*request.role_name});
+    else params.add_null();
+    params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
     auto rows = exec_params(conn,
         "SELECT g.grant_id, g.principal_id, g.role_name, g.role_revision, "
         "g.extra_permissions, g.parent_grant_id, g.delegation_depth, g.remaining_delegation, "
@@ -11444,17 +11469,28 @@ Result<std::vector<world::GrantView>> PostgresCellStore::list_world_grants(
         "FROM oly_cell.world_grants g JOIN oly_cell.world_roles r "
         "ON r.tenant_id = g.tenant_id AND r.world_id = g.world_id "
         "AND r.role_name = g.role_name AND r.revision = g.role_revision "
-        "WHERE g.tenant_id = $1 AND g.world_id = $2 AND g.revoked_at_ms IS NULL "
-        "ORDER BY g.grant_id LIMIT 1025", params);
+        "WHERE g.tenant_id = $1 AND g.world_id = $2 "
+        "AND ($3::bytea IS NULL OR g.grant_id > $3::bytea) "
+        "AND ($4::text = 'all' "
+        "OR ($4::text = 'active' AND g.revoked_at_ms IS NULL "
+        "AND (g.expires_at_ms IS NULL OR g.expires_at_ms > $6)) "
+        "OR ($4::text = 'expired' AND g.revoked_at_ms IS NULL "
+        "AND g.expires_at_ms IS NOT NULL AND g.expires_at_ms <= $6) "
+        "OR ($4::text = 'revoked' AND g.revoked_at_ms IS NOT NULL)) "
+        "AND ($5::bytea IS NULL OR g.principal_id = $5::bytea) "
+        "AND ($7::text IS NULL OR g.role_name = $7::text) "
+        "ORDER BY g.grant_id LIMIT $8", params);
     if (!rows) return fail(rows.error());
 
-    std::vector<world::GrantView> out;
     const int count = PQntuples(*rows);
-    if (count > static_cast<int>(max_world_read_rows)) {
-        return fail(err("world.read_limit_exceeded", "world grants exceed read bound"));
+    if (count > static_cast<int>(request.limit) + 1) {
+        return fail(err("cell.storage_corrupt", "world grant page exceeds lookahead"));
     }
-    out.reserve(static_cast<std::size_t>(count));
-    for (int i = 0; i < count; ++i) {
+    world::GrantPage page;
+    page.truncated = count > static_cast<int>(request.limit);
+    const int take = page.truncated ? static_cast<int>(request.limit) : count;
+    page.grants.reserve(static_cast<std::size_t>(take));
+    for (int i = 0; i < take; ++i) {
         auto grant_id = id_at<world::GrantId>(rows->get(), i, 0);
         auto principal = id_at<PrincipalId>(rows->get(), i, 1);
         const std::string role_name = text_at(rows->get(), i, 2);
@@ -11504,6 +11540,9 @@ Result<std::vector<world::GrantView>> PostgresCellStore::list_world_grants(
                 static_cast<world::PermissionMask>(*role_permissions))) {
             return fail(err("cell.storage_corrupt", "invalid world grant view row"));
         }
+        if (!page.grants.empty() && !(page.grants.back().grant.id < *grant_id)) {
+            return fail(err("cell.storage_corrupt", "world grant page is not ordered"));
+        }
 
         world::Grant grant;
         grant.id = *grant_id;
@@ -11522,21 +11561,18 @@ Result<std::vector<world::GrantView>> PostgresCellStore::list_world_grants(
         world::GrantView view;
         view.grant = grant;
         view.role_permissions = static_cast<world::PermissionMask>(*role_permissions);
-        if (grant.expires_at && grant.expires_at->value <= *now) {
+        if (grant.revoked_at ||
+            (grant.expires_at && grant.expires_at->value <= *now)) {
             view.effective_permissions = 0;
         } else {
             view.effective_permissions = world::combine_grant_permissions(
                 view.role_permissions, grant.extra_permissions);
         }
-        out.push_back(std::move(view));
+        page.grants.push_back(std::move(view));
     }
-    std::sort(out.begin(), out.end(), [](const world::GrantView& a, const world::GrantView& b) {
-        return a.grant.id < b.grant.id;
-    });
-
     auto finished = finish_read_transaction(conn);
     if (!finished) return fail(finished.error());
-    return out;
+    return page;
 }
 
 scene::ScenePresenceOutcome PostgresCellStore::enter_scene(const scene::SceneEnterRequest& request) {
@@ -12390,11 +12426,16 @@ Result<scene::ScenePage> PostgresCellStore::list_scenes(
     return page;
 }
 
-Result<std::vector<scene::SceneParticipantView>>
-PostgresCellStore::list_scene_participants(const scene::SceneKey& key, PrincipalId reader) {
+Result<scene::SceneParticipantPage> PostgresCellStore::list_scene_participants(
+    const scene::SceneParticipantListRequest& request) {
+    const scene::SceneKey& key = request.key;
     auto key_ok = validate_scene_key(key);
     if (!key_ok) return unexpected(key_ok.error());
-    if (reader.is_nil()) return unexpected(err("scene.invalid_command"));
+    if (request.reader.is_nil() || request.limit == 0 ||
+        request.limit > scene::max_scene_member_list_limit ||
+        (request.after_principal && request.after_principal->is_nil())) {
+        return unexpected(err("cell.invalid_command", "invalid scene participant list request"));
+    }
     auto lease = impl_->acquire();
     if (!lease) return unexpected(lease.error());
     auto connected = lease->ensure_connected();
@@ -12406,7 +12447,7 @@ PostgresCellStore::list_scene_participants(const scene::SceneKey& key, Principal
         if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(begin.error());
     }
-    const auto fail = [&](Error error) -> Result<std::vector<scene::SceneParticipantView>> {
+    const auto fail = [&](Error error) -> Result<scene::SceneParticipantPage> {
         abort_transaction(conn);
         if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(std::move(error));
@@ -12416,7 +12457,7 @@ PostgresCellStore::list_scene_participants(const scene::SceneKey& key, Principal
     auto now_value = read_db_wall_ms(conn);
     if (!now_value) return fail(now_value.error());
     const std::int64_t now = *now_value;
-    auto allowed = require_scene_read_access(conn, key, reader, UnixMillis{now});
+    auto allowed = require_scene_read_access(conn, key, request.reader, UnixMillis{now});
     if (!allowed) return fail(allowed.error());
     const std::int32_t expected_partition =
         static_cast<std::int32_t>(partition_for(world_control_stream(
@@ -12430,6 +12471,9 @@ PostgresCellStore::list_scene_participants(const scene::SceneKey& key, Principal
     params.add_id(key.world);
     params.add_id(key.scene);
     params.add_i64(now);
+    if (request.after_principal) params.add_id(*request.after_principal);
+    else params.add_null();
+    params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
     auto rows = exec_params(conn,
         "SELECT p.principal_id, p.state::text, p.joined_at_ms, p.left_at_ms, "
         "pr.generation, pr.last_heartbeat_ms, pr.expires_at_ms "
@@ -12438,16 +12482,19 @@ PostgresCellStore::list_scene_participants(const scene::SceneKey& key, Principal
         "AND pr.world_id = p.world_id AND pr.scene_id = p.scene_id "
         "AND pr.principal_id = p.principal_id AND pr.expires_at_ms > $4 "
         "WHERE p.tenant_id = $1 AND p.world_id = $2 AND p.scene_id = $3 "
-        "ORDER BY p.principal_id LIMIT 1025",
+        "AND ($5::bytea IS NULL OR p.principal_id > $5::bytea) "
+        "ORDER BY p.principal_id LIMIT $6",
         params);
     if (!rows) return fail(rows.error());
     const int count = PQntuples(*rows);
-    if (count > static_cast<int>(scene::max_scene_list_rows)) {
-        return fail(err("scene.read_limit_exceeded", "scene participants exceed read bound"));
+    if (count > static_cast<int>(request.limit) + 1) {
+        return fail(err("cell.storage_corrupt", "scene participant page exceeds lookahead"));
     }
-    std::vector<scene::SceneParticipantView> out;
-    out.reserve(static_cast<std::size_t>(count));
-    for (int i = 0; i < count; ++i) {
+    scene::SceneParticipantPage page;
+    page.truncated = count > static_cast<int>(request.limit);
+    const int take = page.truncated ? static_cast<int>(request.limit) : count;
+    page.participants.reserve(static_cast<std::size_t>(take));
+    for (int i = 0; i < take; ++i) {
         auto principal = id_at<PrincipalId>(rows->get(), i, 0);
         const std::string state = text_at(rows->get(), i, 1);
         auto joined_at = i64_at(rows->get(), i, 2);
@@ -12464,6 +12511,10 @@ PostgresCellStore::list_scene_participants(const scene::SceneKey& key, Principal
         if (principal->is_nil() || *joined_at < 0 ||
             (state != "present" && state != "left")) {
             return fail(err("cell.storage_corrupt", "invalid scene participant view row"));
+        }
+        if (!page.participants.empty() &&
+            !(page.participants.back().principal < *principal)) {
+            return fail(err("cell.storage_corrupt", "scene participant page is not ordered"));
         }
         const bool present = state == "present";
         if (present) {
@@ -12504,18 +12555,23 @@ PostgresCellStore::list_scene_participants(const scene::SceneKey& key, Principal
         view.joined_at = UnixMillis{*joined_at};
         if (left_at->has_value()) view.left_at = UnixMillis{**left_at};
         view.presence = presence;
-        out.push_back(std::move(view));
+        page.participants.push_back(std::move(view));
     }
     auto finished = finish_read_transaction(conn);
     if (!finished) return fail(finished.error());
-    return out;
+    return page;
 }
 
-Result<std::vector<scene::ScenePresenceView>> PostgresCellStore::list_scene_presence(
-    const scene::SceneKey& key, PrincipalId reader) {
+Result<scene::ScenePresencePage> PostgresCellStore::list_scene_presence(
+    const scene::ScenePresenceListRequest& request) {
+    const scene::SceneKey& key = request.key;
     auto key_ok = validate_scene_key(key);
     if (!key_ok) return unexpected(key_ok.error());
-    if (reader.is_nil()) return unexpected(err("scene.invalid_command"));
+    if (request.reader.is_nil() || request.limit == 0 ||
+        request.limit > scene::max_scene_member_list_limit ||
+        (request.after_principal && request.after_principal->is_nil())) {
+        return unexpected(err("cell.invalid_command", "invalid scene presence list request"));
+    }
     auto lease = impl_->acquire();
     if (!lease) return unexpected(lease.error());
     auto connected = lease->ensure_connected();
@@ -12527,7 +12583,7 @@ Result<std::vector<scene::ScenePresenceView>> PostgresCellStore::list_scene_pres
         if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(begin.error());
     }
-    const auto fail = [&](Error error) -> Result<std::vector<scene::ScenePresenceView>> {
+    const auto fail = [&](Error error) -> Result<scene::ScenePresencePage> {
         abort_transaction(conn);
         if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(std::move(error));
@@ -12537,7 +12593,7 @@ Result<std::vector<scene::ScenePresenceView>> PostgresCellStore::list_scene_pres
     auto now_value = read_db_wall_ms(conn);
     if (!now_value) return fail(now_value.error());
     const std::int64_t now = *now_value;
-    auto allowed = require_scene_read_access(conn, key, reader, UnixMillis{now});
+    auto allowed = require_scene_read_access(conn, key, request.reader, UnixMillis{now});
     if (!allowed) return fail(allowed.error());
     const std::int32_t expected_partition =
         static_cast<std::int32_t>(partition_for(world_control_stream(
@@ -12551,6 +12607,9 @@ Result<std::vector<scene::ScenePresenceView>> PostgresCellStore::list_scene_pres
     params.add_id(key.world);
     params.add_id(key.scene);
     params.add_i64(now);
+    if (request.after_principal) params.add_id(*request.after_principal);
+    else params.add_null();
+    params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
     auto rows = exec_params(conn,
         "SELECT pr.principal_id, pr.generation, pr.last_heartbeat_ms, pr.expires_at_ms "
         "FROM oly_cell.scene_presence pr JOIN oly_cell.scene_participants p "
@@ -12558,16 +12617,19 @@ Result<std::vector<scene::ScenePresenceView>> PostgresCellStore::list_scene_pres
         "AND p.scene_id = pr.scene_id AND p.principal_id = pr.principal_id "
         "WHERE pr.tenant_id = $1 AND pr.world_id = $2 AND pr.scene_id = $3 "
         "AND p.state = 'present' AND pr.expires_at_ms > $4 "
-        "ORDER BY pr.principal_id LIMIT 1025",
+        "AND ($5::bytea IS NULL OR pr.principal_id > $5::bytea) "
+        "ORDER BY pr.principal_id LIMIT $6",
         params);
     if (!rows) return fail(rows.error());
     const int count = PQntuples(*rows);
-    if (count > static_cast<int>(scene::max_scene_list_rows)) {
-        return fail(err("scene.read_limit_exceeded", "scene presence exceeds read bound"));
+    if (count > static_cast<int>(request.limit) + 1) {
+        return fail(err("cell.storage_corrupt", "scene presence page exceeds lookahead"));
     }
-    std::vector<scene::ScenePresenceView> out;
-    out.reserve(static_cast<std::size_t>(count));
-    for (int i = 0; i < count; ++i) {
+    scene::ScenePresencePage page;
+    page.truncated = count > static_cast<int>(request.limit);
+    const int take = page.truncated ? static_cast<int>(request.limit) : count;
+    page.presence.reserve(static_cast<std::size_t>(take));
+    for (int i = 0; i < take; ++i) {
         auto principal = id_at<PrincipalId>(rows->get(), i, 0);
         auto generation = i64_at(rows->get(), i, 1);
         auto last_heartbeat = i64_at(rows->get(), i, 2);
@@ -12580,24 +12642,34 @@ Result<std::vector<scene::ScenePresenceView>> PostgresCellStore::list_scene_pres
             *expires <= *last_heartbeat) {
             return fail(err("cell.storage_corrupt", "invalid scene presence view row"));
         }
+        if (!page.presence.empty() && !(page.presence.back().principal < *principal)) {
+            return fail(err("cell.storage_corrupt", "scene presence page is not ordered"));
+        }
         scene::ScenePresenceView view;
         view.key = key;
         view.principal = *principal;
         view.generation = static_cast<std::uint64_t>(*generation);
         view.last_heartbeat_at = UnixMillis{*last_heartbeat};
         view.expires_at = UnixMillis{*expires};
-        out.push_back(std::move(view));
+        page.presence.push_back(std::move(view));
     }
     auto finished = finish_read_transaction(conn);
     if (!finished) return fail(finished.error());
-    return out;
+    return page;
 }
 
-Result<std::vector<scene::SceneVisitorGrantView>> PostgresCellStore::list_scene_visitors(
-    const scene::SceneKey& key, PrincipalId reader) {
+Result<scene::SceneVisitorPage> PostgresCellStore::list_scene_visitors(
+    const scene::SceneVisitorListRequest& request) {
+    const scene::SceneKey& key = request.key;
     auto key_ok = validate_scene_key(key);
     if (!key_ok) return unexpected(key_ok.error());
-    if (reader.is_nil()) return unexpected(err("scene.invalid_command"));
+    if (request.reader.is_nil() || request.limit == 0 ||
+        request.limit > scene::max_scene_member_list_limit ||
+        !scene::valid_scene_visitor_state(request.state) ||
+        (request.after_grant && request.after_grant->is_nil()) ||
+        (request.principal && request.principal->is_nil())) {
+        return unexpected(err("cell.invalid_command", "invalid scene visitor list request"));
+    }
     auto lease = impl_->acquire();
     if (!lease) return unexpected(lease.error());
     auto connected = lease->ensure_connected();
@@ -12609,7 +12681,7 @@ Result<std::vector<scene::SceneVisitorGrantView>> PostgresCellStore::list_scene_
         if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(begin.error());
     }
-    const auto fail = [&](Error error) -> Result<std::vector<scene::SceneVisitorGrantView>> {
+    const auto fail = [&](Error error) -> Result<scene::SceneVisitorPage> {
         abort_transaction(conn);
         if (conn.unusable || PQstatus(conn.raw) != CONNECTION_OK) lease->drop_connection();
         return unexpected(std::move(error));
@@ -12620,7 +12692,7 @@ Result<std::vector<scene::SceneVisitorGrantView>> PostgresCellStore::list_scene_
     if (!now_value) return fail(now_value.error());
     const std::int64_t now = *now_value;
     auto allowed = require_scene_world_access(
-        conn, world::WorldKey{key.tenant, key.world}, reader, UnixMillis{now},
+        conn, world::WorldKey{key.tenant, key.world}, request.reader, UnixMillis{now},
         world::perm_create_scene);
     if (!allowed) return fail(allowed.error());
     const std::int32_t expected_partition =
@@ -12634,20 +12706,37 @@ Result<std::vector<scene::SceneVisitorGrantView>> PostgresCellStore::list_scene_
     params.add_id(key.tenant);
     params.add_id(key.world);
     params.add_id(key.scene);
+    if (request.after_grant) params.add_id(*request.after_grant);
+    else params.add_null();
+    params.add(std::string{scene::scene_visitor_state_name(request.state)});
+    if (request.principal) params.add_id(*request.principal);
+    else params.add_null();
+    params.add_i64(now);
+    params.add_u64(static_cast<std::uint64_t>(request.limit) + 1);
     auto rows = exec_params(conn,
         "SELECT grant_id, principal_id, permissions, issued_by, issued_at_ms, expires_at_ms, "
         "revoked_at_ms FROM oly_cell.scene_visitor_grants "
         "WHERE tenant_id = $1 AND world_id = $2 AND scene_id = $3 "
-        "ORDER BY grant_id LIMIT 1025",
+        "AND ($4::bytea IS NULL OR grant_id > $4::bytea) "
+        "AND ($5::text = 'all' "
+        "OR ($5::text = 'active' AND revoked_at_ms IS NULL "
+        "AND (expires_at_ms IS NULL OR expires_at_ms > $7)) "
+        "OR ($5::text = 'expired' AND revoked_at_ms IS NULL "
+        "AND expires_at_ms IS NOT NULL AND expires_at_ms <= $7) "
+        "OR ($5::text = 'revoked' AND revoked_at_ms IS NOT NULL)) "
+        "AND ($6::bytea IS NULL OR principal_id = $6::bytea) "
+        "ORDER BY grant_id LIMIT $8",
         params);
     if (!rows) return fail(rows.error());
     const int count = PQntuples(*rows);
-    if (count > static_cast<int>(scene::max_scene_list_rows)) {
-        return fail(err("scene.read_limit_exceeded", "scene visitor grants exceed read bound"));
+    if (count > static_cast<int>(request.limit) + 1) {
+        return fail(err("cell.storage_corrupt", "scene visitor page exceeds lookahead"));
     }
-    std::vector<scene::SceneVisitorGrantView> out;
-    out.reserve(static_cast<std::size_t>(count));
-    for (int i = 0; i < count; ++i) {
+    scene::SceneVisitorPage page;
+    page.truncated = count > static_cast<int>(request.limit);
+    const int take = page.truncated ? static_cast<int>(request.limit) : count;
+    page.visitors.reserve(static_cast<std::size_t>(take));
+    for (int i = 0; i < take; ++i) {
         auto grant_id = id_at<scene::SceneVisitorGrantId>(rows->get(), i, 0);
         auto principal = id_at<PrincipalId>(rows->get(), i, 1);
         auto permissions = i64_at(rows->get(), i, 2);
@@ -12670,6 +12759,9 @@ Result<std::vector<scene::SceneVisitorGrantView>> PostgresCellStore::list_scene_
             (*revoked && **revoked < *issued_at)) {
             return fail(err("cell.storage_corrupt", "invalid scene visitor grant view row"));
         }
+        if (!page.visitors.empty() && !(page.visitors.back().id < *grant_id)) {
+            return fail(err("cell.storage_corrupt", "scene visitor page is not ordered"));
+        }
         scene::SceneVisitorGrantView view;
         view.id = *grant_id;
         view.key = key;
@@ -12679,11 +12771,11 @@ Result<std::vector<scene::SceneVisitorGrantView>> PostgresCellStore::list_scene_
         view.issued_at = UnixMillis{*issued_at};
         if (*expires) view.expires_at = UnixMillis{**expires};
         if (*revoked) view.revoked_at = UnixMillis{**revoked};
-        out.push_back(std::move(view));
+        page.visitors.push_back(std::move(view));
     }
     auto finished = finish_read_transaction(conn);
     if (!finished) return fail(finished.error());
-    return out;
+    return page;
 }
 
 struct SceneModerationEventRow {

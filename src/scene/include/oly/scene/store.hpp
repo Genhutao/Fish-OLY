@@ -84,6 +84,29 @@ struct SceneListRequest {
     std::optional<cell::Lifecycle> lifecycle;
 };
 
+struct SceneParticipantListRequest {
+    SceneKey key;
+    PrincipalId reader;
+    std::uint32_t limit{default_scene_member_list_limit};
+    std::optional<PrincipalId> after_principal;
+};
+
+struct ScenePresenceListRequest {
+    SceneKey key;
+    PrincipalId reader;
+    std::uint32_t limit{default_scene_member_list_limit};
+    std::optional<PrincipalId> after_principal;
+};
+
+struct SceneVisitorListRequest {
+    SceneKey key;
+    PrincipalId reader;
+    std::uint32_t limit{default_scene_member_list_limit};
+    std::optional<SceneVisitorGrantId> after_grant;
+    SceneVisitorState state{SceneVisitorState::all};
+    std::optional<PrincipalId> principal;
+};
+
 struct SceneModerationReadRequest {
     SceneKey key;
     PrincipalId reader;
@@ -124,12 +147,12 @@ public:
 
     virtual Result<SceneView> get_scene(const SceneKey& key, PrincipalId reader) = 0;
     virtual Result<ScenePage> list_scenes(const SceneListRequest& request) = 0;
-    virtual Result<std::vector<SceneParticipantView>> list_scene_participants(
-        const SceneKey& key, PrincipalId reader) = 0;
-    virtual Result<std::vector<ScenePresenceView>> list_scene_presence(const SceneKey& key,
-                                                                      PrincipalId reader) = 0;
-    virtual Result<std::vector<SceneVisitorGrantView>> list_scene_visitors(
-        const SceneKey& key, PrincipalId reader) = 0;
+    virtual Result<SceneParticipantPage> list_scene_participants(
+        const SceneParticipantListRequest& request) = 0;
+    virtual Result<ScenePresencePage> list_scene_presence(
+        const ScenePresenceListRequest& request) = 0;
+    virtual Result<SceneVisitorPage> list_scene_visitors(
+        const SceneVisitorListRequest& request) = 0;
     virtual Result<SceneMessagePage> list_scene_messages(const SceneKey& key, PrincipalId reader,
                                                          std::uint64_t after_seq,
                                                          std::uint32_t limit,
