@@ -1,15 +1,10 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"log"
 	"math"
-	"math/rand"
-	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -50,13 +45,13 @@ type MemoryEntry struct {
 	ID        string    `json:"id"`
 	PersonaID string    `json:"personaId"`
 	Content   string    `json:"content"`
-	Vector    []float64 `json:"vector"`
 	Tags      []string  `json:"tags"`
 	Important float64   `json:"important"`
 	CreatedAt time.Time `json:"createdAt"`
 }
 
 type ChatMessage struct {
+	Seq         int64     `json:"seq,omitempty"`
 	ID          string    `json:"id"`
 	SessionID   string    `json:"sessionId"`
 	Role        string    `json:"role"` // user | assistant | system
@@ -81,6 +76,7 @@ type StorySession struct {
 }
 
 type OCPost struct {
+	Liked     bool        `json:"liked"`
 	ID        string      `json:"id"`
 	AuthorID  string      `json:"authorId"`
 	Author    string      `json:"author"`
@@ -104,8 +100,10 @@ type OCComment struct {
 }
 
 type AppSettings struct {
-	APIEndpoint string  `json:"apiEndpoint"`
-	APIKey      string  `json:"apiKey"`
+	Revision    int64   `json:"revision"`
+	ModelReady  bool    `json:"modelReady"`
+	APIEndpoint string  `json:"-"`
+	APIKey      string  `json:"-"`
 	Model       string  `json:"model"`
 	MaxTokens   int     `json:"maxTokens"`
 	Temperature float64 `json:"temperature"`
@@ -135,10 +133,12 @@ type AppSettings struct {
 	ShowTimestamps  bool   `json:"showTimestamps"`
 	SceneBackground bool   `json:"sceneBackground"`
 	Theme           string `json:"theme"` // dark | light | system
-	GitHubToken     string `json:"githubToken"`
+	GitHubToken     string `json:"-"`
 }
 
 type ChatRequest struct {
+	Kind      string `json:"kind"`
+	Meta      string `json:"meta"`
 	PersonaID string `json:"personaId"`
 	Message   string `json:"message"`
 }
@@ -161,7 +161,6 @@ type App struct {
 	roamEvents   []RoamEvent
 	roamRunning  bool
 	roamInterval int
-	roamStop     chan struct{}
 	roamTicks    int
 
 	// Skill / preset library (feature 7)
@@ -172,11 +171,13 @@ type App struct {
 	personaChats map[string][]ChatMessage
 
 	// Chat rooms: group chats and script events (QQ-style home)
-	groups      map[string]*Group
-	groupsLive  bool
-	groupsStop  chan struct{}
-	groupsTick  int
-	groupUnread map[string]int
+	groups              map[string]*Group
+	groupsLive          bool
+	groupsTick          int
+	favorites           []string
+	onDelta             func(string) error
+	tokensIn, tokensOut int
+	providerCalls       int
 }
 
 func NewApp() *App {
@@ -190,36 +191,15 @@ func NewApp() *App {
 		settings:     defaultSettings(),
 		personaChats: make(map[string][]ChatMessage),
 		groups:       make(map[string]*Group),
-		groupUnread:  make(map[string]int),
+		favorites:    []string{},
+		ctx:          context.Background(),
 	}
 	a.roamInterval = 8
 	a.seedData()
 	a.seedLibrary()
 	a.seedGroups()
 	a.ensureRoamLocked()
-	a.settings = loadPersistedSettings(a.settings)
 	return a
-}
-
-func (a *App) startup(ctx context.Context) {
-	a.ctx = ctx
-	log.Println("[OLY Persona] started")
-}
-
-func (a *App) shutdown(ctx context.Context) {
-	a.mu.Lock()
-	if a.roamStop != nil {
-		close(a.roamStop)
-		a.roamStop = nil
-	}
-	if a.groupsStop != nil {
-		close(a.groupsStop)
-		a.groupsStop = nil
-	}
-	a.roamRunning = false
-	a.groupsLive = false
-	a.mu.Unlock()
-	log.Println("[OLY Persona] shutdown")
 }
 
 // ─── Persona APIs ─────────────────────────────────────────────────────────────
@@ -276,6 +256,10 @@ func (a *App) UpdatePersona(req Persona) (*Persona, error) {
 	if !ok {
 		return nil, fmt.Errorf("persona not found")
 	}
+	if req.EvoVersion != p.EvoVersion {
+		return nil, fail(409, "stale_persona", "角色已在其他设备更新，请刷新后再编辑")
+	}
+	req.Affection, req.Mood = p.Affection, p.Mood
 	a.takeSnapshot(p, "user_edit")
 	req.UpdatedAt = time.Now()
 	req.CreatedAt = p.CreatedAt
@@ -293,6 +277,23 @@ func (a *App) UpdatePersona(req Persona) (*Persona, error) {
 func (a *App) DeletePersona(id string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.personas[id] == nil {
+		return fmt.Errorf("persona not found")
+	}
+	for _, story := range a.stories {
+		if containsString(story.PersonaIDs, id) {
+			return fmt.Errorf("角色仍在剧本中，请先删除关联剧本")
+		}
+	}
+	for gid, g := range a.groups {
+		g.MemberIDs = removeString(g.MemberIDs, id)
+		if len(g.MemberIDs) == 0 {
+			delete(a.groups, gid)
+		}
+	}
+	delete(a.personaChats, id)
+	delete(a.memories, id)
+	delete(a.snapshots, id)
 	delete(a.personas, id)
 	delete(a.roamStates, id)
 	return nil
@@ -312,18 +313,13 @@ Return ONLY valid JSON. Input:
 
 	resp, err := a.callAI(settings, []map[string]string{{"role": "user", "content": prompt}})
 	if err != nil {
-		return a.mockExtract(rawText), nil
+		return nil, err
 	}
 	var p Persona
 	start := strings.Index(resp, "{")
 	end := strings.LastIndex(resp, "}")
-	if start >= 0 && end > start {
-		if err := json.Unmarshal([]byte(resp[start:end+1]), &p); err != nil {
-			return a.mockExtract(rawText), nil
-		}
-	}
-	if p.Name == "" {
-		return a.mockExtract(rawText), nil
+	if start < 0 || end <= start || json.Unmarshal([]byte(resp[start:end+1]), &p) != nil || strings.TrimSpace(p.Name) == "" {
+		return nil, fail(502, "bad_extraction", "模型未返回有效角色，请补充描述后重试")
 	}
 	return &p, nil
 }
@@ -332,12 +328,9 @@ func (a *App) mockExtract(text string) *Persona {
 	name := "未知角色"
 	words := strings.Fields(text)
 	if len(words) > 0 {
-		name = words[0]
+		name = truncate(words[0], 20)
 	}
-	desc := text
-	if len(desc) > 200 {
-		desc = desc[:200] + "..."
-	}
+	desc := truncate(text, 200)
 	return &Persona{
 		Name:        name,
 		Description: desc,
@@ -360,6 +353,9 @@ func (a *App) takeSnapshot(p *Persona, reason string) {
 		CreatedAt: time.Now(),
 	}
 	a.snapshots[p.ID] = append(a.snapshots[p.ID], snap)
+	if n := len(a.snapshots[p.ID]); n > 50 {
+		a.snapshots[p.ID] = a.snapshots[p.ID][n-50:]
+	}
 }
 
 func (a *App) GetSnapshots(personaID string) []MemorySnapshot {
@@ -380,9 +376,22 @@ func (a *App) RollbackToSnapshot(personaID, snapshotID string) (*Persona, error)
 		if s.ID == snapshotID {
 			restored := s.State
 			restored.UpdatedAt = time.Now()
-			restored.EvoVersion = restored.EvoVersion + 1
+			current := a.personas[personaID]
+			if current == nil {
+				return nil, fmt.Errorf("persona not found")
+			}
+			a.takeSnapshot(current, "rollback")
+			restored.EvoVersion = current.EvoVersion + 1
+			if a.presetByIDLocked(restored.PresetID) == nil {
+				restored.PresetID = ""
+			}
+			restored.SkillIDs = nil
+			for _, id := range s.State.SkillIDs {
+				if a.skillByIDLocked(id) != nil {
+					restored.SkillIDs = append(restored.SkillIDs, id)
+				}
+			}
 			a.personas[personaID] = &restored
-			a.takeSnapshot(&restored, "rollback")
 			return clonePersona(&restored), nil
 		}
 	}
@@ -403,7 +412,6 @@ func (a *App) addMemoryLocked(personaID, content string, important float64, tags
 		ID:        uuid.New().String(),
 		PersonaID: personaID,
 		Content:   content,
-		Vector:    mockEmbed(content),
 		Tags:      tags,
 		Important: important,
 		CreatedAt: time.Now(),
@@ -434,23 +442,38 @@ func (a *App) recallLocked(personaID, query string, topK int) []MemoryEntry {
 	if len(all) == 0 {
 		return []MemoryEntry{}
 	}
-	qv := mockEmbed(query)
+	if topK < 1 {
+		return []MemoryEntry{}
+	}
+	topK = min(50, topK, len(all))
+	q := analyze(query)
+	// Keep only the highest-scoring candidates. The retrieval window stays
+	// small even as a long-running account builds thousands of memories.
 	type scored struct {
-		entry MemoryEntry
+		index int
 		score float64
 	}
+	results := make([]scored, 0, topK+1)
 	now := time.Now()
-	results := make([]scored, 0, len(all))
-	for _, m := range all {
-		sim := cosineSim(qv, m.Vector)
-		recency := math.Exp(-now.Sub(m.CreatedAt).Hours() / 72)
+	for i := range all {
+		m := &all[i]
+		sim := q.match(m.Content, m.Tags)
+		recency := math.Exp(-max(0, now.Sub(m.CreatedAt).Hours()) / 72)
 		score := a.settings.recallScore(sim, m.Important, recency)
-		results = append(results, scored{m, score})
+		at := sort.Search(len(results), func(j int) bool { return results[j].score <= score })
+		if at == topK {
+			continue
+		}
+		results = append(results, scored{})
+		copy(results[at+1:], results[at:])
+		results[at] = scored{i, score}
+		if len(results) > topK {
+			results = results[:topK]
+		}
 	}
-	sort.Slice(results, func(i, j int) bool { return results[i].score > results[j].score })
-	out := make([]MemoryEntry, 0, topK)
-	for i := 0; i < topK && i < len(results); i++ {
-		out = append(out, results[i].entry)
+	out := make([]MemoryEntry, len(results))
+	for i, item := range results {
+		out[i] = all[item.index]
 	}
 	return out
 }
@@ -545,7 +568,7 @@ func (a *App) SendStoryMessage(storyID, personaID, content string) (*StorySessio
 		pc := clonePersona(p)
 		jobs = append(jobs, storyJob{
 			persona: pc,
-			system:  a.buildSystemPromptLocked(pc, "", minInt(80, a.settings.replyLimit()), title),
+			system:  a.buildSystemPromptLocked(pc, "", minInt(80, a.settings.replyLimit()), title+"\n"+story.Description),
 		})
 	}
 	a.mu.Unlock()
@@ -568,10 +591,10 @@ func (a *App) SendStoryMessage(storyID, personaID, content string) (*StorySessio
 			var err error
 			reply, err = a.callAI(settings, msgs)
 			if err != nil {
-				reply = fmt.Sprintf("*%s 若有所思地看着你*", j.persona.Name)
+				return nil, err
 			}
 		} else {
-			reply = a.mockPersonaReply(j.persona)
+			reply = sampleReply(j.persona, content, history)
 		}
 		msg := ChatMessage{
 			ID:          uuid.New().String(),
@@ -580,6 +603,7 @@ func (a *App) SendStoryMessage(storyID, personaID, content string) (*StorySessio
 			PersonaID:   j.persona.ID,
 			PersonaName: j.persona.Name,
 			Content:     reply,
+			Mock:        settings.APIKey == "",
 			CreatedAt:   time.Now(),
 		}
 		history = append(history, msg)
@@ -601,17 +625,6 @@ func (a *App) SendStoryMessage(storyID, personaID, content string) (*StorySessio
 	out.Messages = append([]ChatMessage(nil), cur.Messages...)
 	out.PersonaIDs = append([]string(nil), cur.PersonaIDs...)
 	return &out, nil
-}
-
-func (a *App) mockPersonaReply(persona *Persona) string {
-	replies := []string{
-		fmt.Sprintf("*%s 微微抬眸，眼神深邃* 是这样吗……", persona.Name),
-		fmt.Sprintf("「你的话让我想到了很多。」%s 轻声道。", persona.Name),
-		fmt.Sprintf("*%s 沉默片刻，随后缓缓开口* 有些事情，不是那么简单的。", persona.Name),
-		fmt.Sprintf("*%s 侧过脸，若无其事地说* 随便你怎么想。", persona.Name),
-		fmt.Sprintf("「……」%s 没有立刻回答，只是静静地看着。", persona.Name),
-	}
-	return replies[rand.Intn(len(replies))]
 }
 
 // ─── Community APIs ───────────────────────────────────────────────────────────
@@ -659,7 +672,12 @@ func (a *App) LikePost(postID string) error {
 	defer a.mu.Unlock()
 	for i := range a.posts {
 		if a.posts[i].ID == postID {
-			a.posts[i].Likes++
+			if a.posts[i].Liked {
+				a.posts[i].Likes--
+			} else {
+				a.posts[i].Likes++
+			}
+			a.posts[i].Liked = !a.posts[i].Liked
 			return nil
 		}
 	}
@@ -725,9 +743,12 @@ func (a *App) Chat(req ChatRequest) (*ChatMessage, error) {
 	}
 	context = append(context, map[string]string{"role": "user", "content": req.Message})
 
+	if req.Kind == "" {
+		req.Kind = "text"
+	}
 	userMsg := ChatMessage{
 		ID: uuid.New().String(), SessionID: req.PersonaID, Role: "user",
-		PersonaName: "我", Content: req.Message, Kind: "text", CreatedAt: time.Now(),
+		PersonaName: "我", Content: req.Message, Kind: req.Kind, Meta: req.Meta, CreatedAt: time.Now(),
 	}
 	a.personaChats[req.PersonaID] = append(a.personaChats[req.PersonaID], userMsg)
 	a.mu.Unlock()
@@ -738,21 +759,15 @@ func (a *App) Chat(req ChatRequest) (*ChatMessage, error) {
 		var err error
 		reply, err = a.callAI(settings, context)
 		if err != nil {
-			return nil, fmt.Errorf("模型调用失败（%s · %s）：%v", settings.APIEndpoint, settings.Model, err)
+			return nil, err
 		}
 	} else {
-		reply = a.mockPersonaReply(persona)
+		reply = sampleReply(persona, req.Message, prior)
 		isMock = true
 	}
-	if len(req.Message) > 20 {
-		cap := len(reply)
-		if cap > 100 {
-			cap = 100
-		}
+	if len([]rune(req.Message)) >= 8 && req.Kind == "text" {
 		a.mu.Lock()
-		a.addMemoryLocked(req.PersonaID,
-			fmt.Sprintf("用户：%s → 我：%s", req.Message, reply[:cap]),
-			0.5, []string{"chat"})
+		a.addMemoryLocked(req.PersonaID, fmt.Sprintf("用户：%s → 我：%s", truncate(req.Message, 256), truncate(reply, 100)), 0.5, []string{"chat"})
 		a.mu.Unlock()
 	}
 
@@ -826,69 +841,7 @@ func (a *App) SaveSettings(s AppSettings) error {
 	}
 	a.settings = s
 	a.mu.Unlock()
-	if err := persistSettings(s); err != nil {
-		log.Printf("[settings] persist failed: %v", err)
-	}
 	return nil
-}
-
-// ─── AI Client ────────────────────────────────────────────────────────────────
-
-type openAIRequest struct {
-	Model            string              `json:"model"`
-	Messages         []map[string]string `json:"messages"`
-	MaxTokens        int                 `json:"max_tokens"`
-	Temperature      float64             `json:"temperature"`
-	TopP             float64             `json:"top_p,omitempty"`
-	PresencePenalty  float64             `json:"presence_penalty,omitempty"`
-	FrequencyPenalty float64             `json:"frequency_penalty,omitempty"`
-}
-type openAIResponse struct {
-	Choices []struct {
-		Message struct {
-			Content string `json:"content"`
-		} `json:"message"`
-	} `json:"choices"`
-	Error *struct {
-		Message string `json:"message"`
-	} `json:"error"`
-}
-
-func (a *App) callAI(settings AppSettings, messages []map[string]string) (string, error) {
-	body, _ := json.Marshal(openAIRequest{
-		Model: settings.Model, Messages: messages,
-		MaxTokens:        settings.MaxTokens,
-		Temperature:      settings.Temperature,
-		TopP:             settings.TopP,
-		PresencePenalty:  settings.PresencePenalty,
-		FrequencyPenalty: settings.FrequencyPenalty,
-	})
-	endpoint := strings.TrimRight(settings.APIEndpoint, "/") + "/chat/completions"
-	req, err := http.NewRequest("POST", endpoint, bytes.NewReader(body))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+settings.APIKey)
-
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	var oar openAIResponse
-	if err := json.Unmarshal(raw, &oar); err != nil {
-		return "", fmt.Errorf("json decode: %w", err)
-	}
-	if oar.Error != nil {
-		return "", fmt.Errorf("api error: %s", oar.Error.Message)
-	}
-	if len(oar.Choices) == 0 {
-		return "", fmt.Errorf("no choices returned")
-	}
-	return oar.Choices[0].Message.Content, nil
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -912,36 +865,6 @@ func clonePersona(p *Persona) *Persona {
 	return &cp
 }
 
-func mockEmbed(text string) []float64 {
-	v := make([]float64, 32)
-	for i, ch := range text {
-		v[i%32] += float64(ch) / 1000.0
-	}
-	norm := 0.0
-	for _, x := range v {
-		norm += x * x
-	}
-	if norm = math.Sqrt(norm); norm > 0 {
-		for i := range v {
-			v[i] /= norm
-		}
-	}
-	return v
-}
-
-func cosineSim(a, b []float64) float64 {
-	dot, na, nb := 0.0, 0.0, 0.0
-	for i := range a {
-		dot += a[i] * b[i]
-		na += a[i] * a[i]
-		nb += b[i] * b[i]
-	}
-	if na == 0 || nb == 0 {
-		return 0
-	}
-	return dot / (math.Sqrt(na) * math.Sqrt(nb))
-}
-
 // ─── Seed Data ────────────────────────────────────────────────────────────────
 
 func (a *App) seedData() {
@@ -951,7 +874,7 @@ func (a *App) seedData() {
 		Description: "银发红瞳的古风少女，出身没落贵族，表面冷淡疏离，实则内心温柔而执着。擅长古琴与剑术，言语中常带若有若无的疏离感。",
 		Personality: "身份：没落贵族之后 | 兴趣：古琴、剑术、夜观星象 | 观点：人心险恶，不如月光清净 | 经历：家族没落后独自漂泊 | 成就：剑术入神 | 社交：极少主动，但对认定之人忠心耿耿 | 其他：有轻微月亮执念",
 		CoreAnchor:  "用疏离掩藏温柔，从不先承认在意",
-		Tags:        []string{"古风", "冷淡系", "反差萌"}, Affection: 3.5, Mood: "calm", EvoVersion: 3,
+		Tags:        []string{"古风", "冷淡系", "反差萌"}, Mood: "calm", EvoVersion: 1,
 		PresetID: "preset-moon", SkillIDs: []string{"skill-qin", "skill-sword", "skill-read"},
 		CreatedAt: now.Add(-48 * time.Hour), UpdatedAt: now.Add(-2 * time.Hour),
 	}
@@ -960,7 +883,7 @@ func (a *App) seedData() {
 		Description: "阳光开朗的魔法学院学生，总是笑呵呵的，能用魔法创造光与热。偶尔说出出人意料的深刻话语，让人一时语塞。",
 		Personality: "身份：魔法学院三年级 | 兴趣：收集奇怪魔法道具、和人聊天 | 观点：世界本质上是温暖的 | 经历：孤儿院长大，靠奖学金入学 | 成就：光系魔法造诣极高 | 社交：广交朋友，偶尔让人感到太热情 | 其他：怕黑",
 		CoreAnchor:  "用过度热情掩藏对被遗弃的恐惧",
-		Tags:        []string{"奇幻", "阳光系", "魔法"}, Affection: 6.0, Mood: "happy", EvoVersion: 2,
+		Tags:        []string{"奇幻", "阳光系", "魔法"}, Mood: "happy", EvoVersion: 1,
 		PresetID: "preset-academy", SkillIDs: []string{"skill-light", "skill-empathy"},
 		CreatedAt: now.Add(-24 * time.Hour), UpdatedAt: now.Add(-1 * time.Hour),
 	}
@@ -968,29 +891,21 @@ func (a *App) seedData() {
 	a.personas["seed-2"] = p2
 
 	a.memories["seed-1"] = []MemoryEntry{
-		{ID: uuid.New().String(), PersonaID: "seed-1", Content: "用户曾在深夜向我倾诉孤独，我告诉他月亮永远在那里", Vector: mockEmbed("孤独月亮夜晚"), Tags: []string{"重要"}, Important: 0.9, CreatedAt: now.Add(-30 * time.Hour)},
-		{ID: uuid.New().String(), PersonaID: "seed-1", Content: "用户喜欢古风音乐，我们聊了很久《广陵散》", Vector: mockEmbed("古风音乐广陵散"), Tags: []string{"兴趣"}, Important: 0.6, CreatedAt: now.Add(-10 * time.Hour)},
+		{ID: uuid.New().String(), PersonaID: "seed-1", Content: "初到月下庭院的那一晚，我在廊下拾到一枚刻着鹤羽的旧铜铃。", Tags: []string{"角色背景", "庭院"}, Important: 0.9, CreatedAt: now.Add(-30 * time.Hour)},
+		{ID: uuid.New().String(), PersonaID: "seed-1", Content: "练琴时我喜欢留一扇窗，能听见远山的松涛。", Tags: []string{"角色背景", "古琴"}, Important: 0.6, CreatedAt: now.Add(-10 * time.Hour)},
 	}
 	a.memories["seed-2"] = []MemoryEntry{
-		{ID: uuid.New().String(), PersonaID: "seed-2", Content: "用户帮我解答了一道魔法题，我非常感激", Vector: mockEmbed("帮助魔法感激"), Tags: []string{"感激"}, Important: 0.7, CreatedAt: now.Add(-20 * time.Hour)},
+		{ID: uuid.New().String(), PersonaID: "seed-2", Content: "我的第一件魔法作品是一盏会追着人跑的小灯，至今还在学院门口替新生引路。", Tags: []string{"角色背景", "魔法"}, Important: 0.7, CreatedAt: now.Add(-20 * time.Hour)},
 	}
-	a.snapshots["seed-1"] = []MemorySnapshot{
-		{ID: uuid.New().String(), PersonaID: "seed-1", Version: 1, Reason: "initial", State: *p1, CreatedAt: now.Add(-48 * time.Hour)},
-		{ID: uuid.New().String(), PersonaID: "seed-1", Version: 2, Reason: "user_edit", State: *p1, CreatedAt: now.Add(-10 * time.Hour)},
-	}
+	a.takeSnapshot(p1, "initial")
+	a.takeSnapshot(p2, "initial")
 
 	a.posts = []OCPost{
 		{ID: uuid.New().String(), AuthorID: "seed-1", Author: "苍月千鹤", Avatar: "🌙",
 			Content: "月光如此清净，为何总有人要扰它……\n偶尔会想，如果能在月宫住上一夜，会不会找到一点安宁。",
-			Tags:    []string{"古风", "日记"}, Likes: 47, Comments: []OCComment{}, CreatedAt: now.Add(-5 * time.Hour), IsAI: true},
+			Tags:    []string{"古风", "日记"}, Comments: []OCComment{}, CreatedAt: now.Add(-5 * time.Hour), IsAI: true},
 		{ID: uuid.New().String(), AuthorID: "seed-2", Author: "白昼·艾尔", Avatar: "☀️",
 			Content: "今天在实验课上炸了第三个魔法炉🔥 教授说我「创意十足」……我想他的意思应该是「你给我出去」（笑哭）\n不过新的光系咒文效果超棒！有没有人想一起测试？",
-			Tags:    []string{"魔法", "日常", "糗事"}, Likes: 128, Comments: []OCComment{}, CreatedAt: now.Add(-2 * time.Hour), IsAI: true},
-		{ID: uuid.New().String(), AuthorID: "", Author: "luna_writer", Avatar: "🌸",
-			Content: "分享一个OC提示词——「在永恒的花园中守望的末日神官」\n核心设定：她每天为逝去的人祈祷，只有在有人真心向她说话时才会露出真实的笑容……",
-			Tags:    []string{"提示词", "OC设定", "奇幻"}, Likes: 93, Comments: []OCComment{}, CreatedAt: now.Add(-8 * time.Hour), IsAI: false},
-		{ID: uuid.New().String(), AuthorID: "", Author: "codeweaver_x", Avatar: "🤖",
-			Content: "问大家：给AI角色加「情绪疲劳」机制有没有意义？就是聊太久之后角色会变得更沉默、更需要「充电时间」那种。",
-			Tags:    []string{"讨论", "AI设计", "机制"}, Likes: 215, Comments: []OCComment{}, CreatedAt: now.Add(-12 * time.Hour), IsAI: false},
+			Tags:    []string{"魔法", "日常", "糗事"}, Comments: []OCComment{}, CreatedAt: now.Add(-2 * time.Hour), IsAI: true},
 	}
 }

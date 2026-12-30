@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -25,6 +26,8 @@ type GitHubSkill struct {
 
 type ghSearchResp struct {
 	Items []struct {
+		Private         bool   `json:"private"`
+		Visibility      string `json:"visibility"`
 		FullName        string `json:"full_name"`
 		Name            string `json:"name"`
 		Description     string `json:"description"`
@@ -45,27 +48,36 @@ type ghTreeResp struct {
 	Message string `json:"message"`
 }
 
+var githubRepoName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][-A-Za-z0-9_.]{0,99}$`)
+
 func (a *App) githubGet(rawURL string, settings AppSettings) ([]byte, error) {
-	req, err := http.NewRequest("GET", rawURL, nil)
+	req, err := http.NewRequestWithContext(a.ctx, "GET", rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "oly-persona-demo")
-	if settings.GitHubToken != "" {
+	if strings.Contains(req.URL.Path, "/contents/") {
+		req.Header.Set("Accept", "application/vnd.github.raw+json")
+	}
+	req.Header.Set("User-Agent", "oly-persona")
+	// Never transfer search credentials to repository tree or content requests.
+	if settings.GitHubToken != "" && req.URL.Scheme == "https" && req.URL.Host == "api.github.com" && req.URL.Path == "/search/repositories" {
 		req.Header.Set("Authorization", "Bearer "+settings.GitHubToken)
 	}
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: upstream.CheckRedirect}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("无法连接 GitHub：%v", err)
+		return nil, fmt.Errorf("无法连接 GitHub，请稍后重试")
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode == 403 || resp.StatusCode == 429 {
-		return nil, fmt.Errorf("GitHub 限流，请在设置里填入 GitHub Token")
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+	if err != nil || len(body) > 4<<20 {
+		return nil, fmt.Errorf("GitHub 返回的内容过大或不完整")
 	}
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode == 403 || resp.StatusCode == 429 {
+		return nil, fmt.Errorf("GitHub 请求已达限制，请稍后重试")
+	}
+	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("GitHub 返回 %d", resp.StatusCode)
 	}
 	return body, nil
@@ -82,14 +94,14 @@ func (a *App) SearchGitHubSkills(query string) ([]GitHubSkill, error) {
 		q = "ui design"
 	}
 	// A direct owner/repo is treated as an explicit target.
-	if strings.Count(q, "/") == 1 && !strings.ContainsAny(q, " \t") {
+	if githubRepoName.MatchString(q) {
 		return []GitHubSkill{{
 			FullName: q, Name: strings.Split(q, "/")[1],
 			Description: "直接导入这个仓库里的第一个 SKILL.md", URL: "https://github.com/" + q,
 			Icon: "🐙",
 		}}, nil
 	}
-	search := fmt.Sprintf("%s skill in:name,description", q)
+	search := fmt.Sprintf("%s skill in:name,description is:public", q)
 	u := "https://api.github.com/search/repositories?q=" + url.QueryEscape(search) +
 		"&sort=stars&order=desc&per_page=15"
 
@@ -107,6 +119,9 @@ func (a *App) SearchGitHubSkills(query string) ([]GitHubSkill, error) {
 
 	out := make([]GitHubSkill, 0, len(parsed.Items))
 	for _, it := range parsed.Items {
+		if it.Private || it.Visibility != "public" || !githubRepoName.MatchString(it.FullName) {
+			continue
+		}
 		blob := strings.ToLower(it.Name + " " + it.Description)
 		if !strings.Contains(blob, "skill") && !strings.Contains(blob, "agent") && !strings.Contains(blob, "prompt") {
 			continue
@@ -163,7 +178,7 @@ func (a *App) ImportGitHubSkill(repo string) (*Skill, error) {
 	repo = strings.TrimSpace(repo)
 	repo = strings.TrimPrefix(repo, "https://github.com/")
 	repo = strings.TrimSuffix(repo, "/")
-	if strings.Count(repo, "/") != 1 {
+	if !githubRepoName.MatchString(repo) {
 		return nil, fmt.Errorf("仓库格式应为 owner/repo")
 	}
 
@@ -179,7 +194,7 @@ func (a *App) ImportGitHubSkill(repo string) (*Skill, error) {
 
 	var candidates []string
 	for _, item := range tree.Tree {
-		if item.Type == "blob" && strings.HasSuffix(strings.ToLower(item.Path), "skill.md") {
+		if item.Type == "blob" && (strings.EqualFold(item.Path, "skill.md") || strings.HasSuffix(strings.ToLower(item.Path), "/skill.md")) {
 			candidates = append(candidates, item.Path)
 		}
 	}
@@ -202,7 +217,14 @@ func (a *App) ImportGitHubSkill(repo string) (*Skill, error) {
 	}
 	path := candidates[0]
 
-	rawURL := fmt.Sprintf("https://api.github.com/repos/%s/contents/%s", repo, url.PathEscape(path))
+	parts := strings.Split(path, "/")
+	for i, part := range parts {
+		if part == "" || part == ".." || part == "." {
+			return nil, fmt.Errorf("无效的技能文件路径")
+		}
+		parts[i] = url.PathEscape(part)
+	}
+	rawURL := fmt.Sprintf("https://api.github.com/repos/%s/contents/%s", repo, strings.Join(parts, "/"))
 	raw, err := a.githubGet(rawURL, settings)
 	if err != nil {
 		return nil, err
@@ -216,8 +238,10 @@ func (a *App) ImportGitHubSkill(repo string) (*Skill, error) {
 	if desc == "" {
 		desc = "从 GitHub 导入的界面/agent 技能"
 	}
-	if len(prompt) > 6000 {
-		prompt = prompt[:6000] + "…"
+	prompt = truncate(prompt, 5999)
+	name = truncate(name, 59)
+	if strings.TrimSpace(prompt) == "" {
+		return nil, fmt.Errorf("技能文件没有正文")
 	}
 
 	skill := Skill{

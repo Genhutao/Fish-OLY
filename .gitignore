@@ -32,3 +32,23 @@ Thumbs.db
 
 # 含私钥，不提交
 docs/仓库连接信息.md
+
+# Server data, test reports and local development toolchains
+/data/
+/.tools/
+/artifacts/
+*.db
+*.db-wal
+*.db-shm
+/frontend/test-results/
+/frontend/playwright-report/
+/frontend/blob-report/
+*.out
+*.test
+*.prof
+**/server.env
+*.sqlite
+*.sqlite-*
+*.bak
+*.jks
+*.keystore

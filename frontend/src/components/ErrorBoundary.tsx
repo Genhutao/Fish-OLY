@@ -19,14 +19,12 @@ export class ErrorBoundary extends Component<Props, State> {
       return (
         <div className="mx-auto max-w-2xl px-8 py-10">
           <div className="card border-ember/40 p-5">
-            <h2 className="display text-[18px] text-ember">这个页面崩了</h2>
-            <p className="mt-2 text-[12px] text-body/80">把下面的信息发给开发者即可定位。</p>
-            <pre className="mt-3 max-h-[50vh] overflow-auto whitespace-pre-wrap rounded-md bg-field p-3 font-mono text-[10.5px] leading-relaxed text-body/70">
-              {this.state.error.stack || this.state.error.message}
-            </pre>
-            <button className="btn-primary mt-4 h-8 px-3 text-[12px]" onClick={() => this.setState({ error: null })}>
-              重试
-            </button>
+            <h2 className="display text-[18px] text-ember">页面暂时无法显示</h2>
+            <p className="mt-2 text-sm text-muted" role="alert">请检查网络连接。若刚刚更新了版本，可以重新载入应用。</p>
+            <div className="mt-4 flex flex-wrap gap-2">
+              <button className="btn-primary btn-sm" onClick={() => this.setState({ error: null })}>重试</button>
+              <button className="btn-outline btn-sm" onClick={() => window.location.reload()}>重新载入</button>
+            </div>
           </div>
         </div>
       )

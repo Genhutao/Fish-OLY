@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Convenience launcher for the built binary (Linux / macOS).
-# Build first: ./build.sh
-set -e
+set -euo pipefail
 cd "$(dirname "$0")"
+if [[ ! -x bin/oly-persona ]]; then
+    echo 'Run bash build.sh linux first.' >&2
+    exit 1
+fi
 exec ./bin/oly-persona "$@"

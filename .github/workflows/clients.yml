@@ -1,0 +1,97 @@
+name: Native clients
+on:
+  push:
+    paths: ['platform/**', 'build.sh', 'build.ps1', 'start.sh', '.github/workflows/clients.yml']
+  pull_request:
+    paths: ['platform/**', 'build.sh', 'build.ps1', 'start.sh', '.github/workflows/clients.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clients-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop:
+    name: Desktop / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: platform/desktop/go.mod
+          cache-dependency-path: platform/desktop/go.sum
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test desktop module
+        working-directory: platform/desktop
+        run: go test ./...
+      - name: Inspect desktop module
+        working-directory: platform/desktop
+        run: go vet ./...
+      - name: Package and test WebKitGTK
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 xvfb xauth dbus-x11 desktop-file-utils
+          bash build.sh linux
+          desktop-file-validate platform/linux/oly-persona.desktop
+          dpkg-deb --info bin/*.deb
+          dpkg-deb --extract bin/*.deb unpacked
+          cmp bin/oly-persona unpacked/usr/bin/oly-persona
+          test -x unpacked/usr/bin/oly-persona
+          test -x unpacked/usr/bin/oly-persona-software
+          dbus-run-session -- xvfb-run -a python3 platform/desktop/smoke.py unpacked/usr/bin/oly-persona
+          dbus-run-session -- xvfb-run -a python3 platform/desktop/smoke.py unpacked/usr/bin/oly-persona-software
+      - name: Package and test WebView2
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\build.ps1 -Target windows
+          python platform/desktop/smoke.py bin/oly-persona.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oly-persona-${{ runner.os }}-amd64
+          if-no-files-found: error
+          path: |
+            bin/*.deb
+            bin/*.exe
+  android:
+    name: Android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Install SDK components
+        run: sdkmanager 'platforms;android-36' 'build-tools;35.0.0'
+      - name: Test, lint and verify debug APK
+        run: |
+          bash build.sh android
+          (cd platform/android && bash gradlew --no-daemon lintDebug)
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose bin/oly-persona-debug.apk
+      - name: Check production origin policy
+        working-directory: platform/android
+        run: |
+          if bash gradlew --no-daemon checkReleaseOrigin; then
+            echo 'Release unexpectedly accepted loopback HTTP'
+            exit 1
+          fi
+          bash gradlew --no-daemon -PolyServer=https://oly.example.invalid assembleRelease testReleaseUnitTest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oly-persona-android-debug
+          if-no-files-found: error
+          path: bin/oly-persona-debug.apk

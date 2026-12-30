@@ -48,7 +48,7 @@ export default {
         mono: ['JetBrains Mono', 'Cascadia Mono', 'Consolas', 'monospace'],
       },
       borderRadius: {
-        sm: '8px', DEFAULT: '12px', md: '14px', lg: '20px', xl: '26px', '2xl': '32px',
+        sm: '7px', DEFAULT: '10px', md: '12px', lg: '16px', xl: '21px', '2xl': '28px',
       },
       boxShadow: {
         card: 'var(--shadow-card)',

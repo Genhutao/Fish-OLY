@@ -1,0 +1,25 @@
+[Unit]
+Description=OLY Persona
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=oly-persona
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/oly-persona
+EnvironmentFile=/etc/oly-persona/server.env
+ExecStart=/opt/oly/olyd -listen 127.0.0.1:8787 -db /var/lib/oly-persona/oly.db
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+UMask=0077
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

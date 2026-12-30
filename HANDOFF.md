@@ -1,5 +1,25 @@
 # 接手记录（HANDOFF）
 
+## 0.2 · 服务端和多端客户端
+
+从 Fish-OLY 的 `941f485` 基线迁移。启动与验证见 [README](README.md)。旧架构中的本地业务调用已替换为同源 HTTP 和 SSE，模型与计费凭据只能进入服务端配置。
+
+| 维护任务 | 文件 |
+| --- | --- |
+| 启动参数、静态资源、备份 | `main.go`、`assets.go`、`bundle.go`、`backup.go` |
+| 账号、恢复、导出、运营 | `auth.go`、`recovery.go`、`export.go`、`admin.go` |
+| 世界持久化、消息、搜索和同步 | `schema.sql`、`world.go`、`messages_http.go`、`message_search.go`、`stream.go` |
+| 模型调用、角色、回忆和技能 | `provider.go`、`app.go`、`relevance.go`、`library.go` |
+| 额度与收款、社区广场 | `internal/commerce`、`feed.go` |
+| 网络、登录、页面、计费 | `frontend/src/api`、`frontend/src/auth`、`frontend/src/pages`、`frontend/src/billing` |
+| 桌面、移动、构建、部署 | `platform/`、`scripts/`、`deploy/`、`.github/workflows/` |
+
+改动接口时同步更新 [API 契约](api/openapi.yaml)，在 `frontend` 运行 `pnpm run schema` 后检查生成差异。不要手改 `schema.d.ts`。运行验证前先确认数据库是可丢弃的测试库。不要提交 `.tools/`、`bin/`、`data/`、`artifacts/` 或签名材料。
+
+## 以下为早期 Wails 版本历史
+
+以下命令、机器目录和功能描述仅对应 2026 年 11 月的开发环境。不要用于当前版本的安装。
+
 - 时间：2026-11-24
 - 工作区：`F:\AI-All\OLY`
 - 接手时环境：Windows（无 Go / wails / pnpm），项目由上一轮在 Linux 容器里构建

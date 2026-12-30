@@ -1,162 +1,147 @@
-import { useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { motion } from 'framer-motion'
-import { Bell, Pin, Search, Settings2, Sparkles, UserPlus } from 'lucide-react'
-import { cn } from '../ui'
-import { previewOf, useNow, type Convo } from './parts'
+import { Plus, Search, Sparkles, Users, X } from 'lucide-react'
+import { api, type RoomInput } from '../../bridge'
+import { Avatar, SceneArt } from '../Artwork'
+import { RequestState, errorText, useRemote } from '../remote'
+import { Switch, cn, useToast } from '../ui'
+import { sceneOf, type Convo } from './parts'
 
-type Tab = 'all' | 'direct' | 'group' | 'script'
+const tabs = [['all', '全部'], ['persona', '单聊'], ['group', '群聊'], ['script', '剧本']] as const
+type Tab = typeof tabs[number][0]
 
-export function ChatList({
-  convos, activeId, onSelect, onOpenSettings,
-}: {
-  convos: Convo[]
-  activeId: string
-  onSelect: (id: string) => void
-  onOpenSettings: () => void
+function dateLabel(iso: string) {
+  const date = new Date(iso)
+  if (!Number.isFinite(+date)) return ''
+  return date.toDateString() === new Date().toDateString()
+    ? date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+    : date.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })
+}
+
+export const ChatList = memo(function ChatList({ convos, activeId, onSelect, onLive, onCreate, loading, error, refresh, drafts }: {
+  convos: Convo[]; activeId: string; onSelect: (id: string) => void; onLive: () => Promise<void>
+  onCreate: (kind: RoomInput['kind']) => void
+  loading: boolean; error?: string; refresh: () => void; drafts: Record<string, string>
 }) {
   const [tab, setTab] = useState<Tab>('all')
   const [query, setQuery] = useState('')
-  const now = useNow(20000)
-
+  const previousRow = useRef<HTMLButtonElement | null>(null)
+  useEffect(() => {
+    if (activeId || !previousRow.current) return
+    const row = previousRow.current
+    previousRow.current = null
+    if (row.isConnected) {
+      row.focus({ preventScroll: true })
+      row.scrollIntoView({ block: 'nearest' })
+    }
+  }, [activeId])
+  const toast = useToast()
+  const live = useRemote('groups-live', ['rooms'], api.getGroupsLive)
+  const [saving, setSaving] = useState(false)
+  const updateLive = async (next: boolean) => {
+    if (saving) return
+    setSaving(true)
+    try {
+      await api.setGroupsLive(next)
+      await Promise.all([live.refresh(), onLive()])
+      toast.push(next ? '已开启房间自动演绎' : '已暂停房间自动演绎')
+    } catch (err) { toast.push(errorText(err), 'error') }
+    finally { setSaving(false) }
+  }
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
-    return convos
-      .filter(c => tab === 'all' || (tab === 'direct' && c.type === 'persona') || (tab === 'group' && c.type === 'group') || (tab === 'script' && c.type === 'script'))
+    return convos.filter(c => tab === 'all' || c.type === tab)
       .filter(c => !q || (c.name + c.subtitle + c.lastText).toLowerCase().includes(q))
       .sort((a, b) => +new Date(b.lastAt) - +new Date(a.lastAt))
   }, [convos, tab, query])
-
-  const totalUnread = convos.reduce((n, c) => n + c.unread, 0)
-
   return (
-    <aside className="flex w-[286px] shrink-0 flex-col border-r border-border/70 bg-panel/40">
-      {/* Me */}
-      <div className="flex items-center gap-3 px-4 pb-3 pt-4">
-        <div className="relative">
-          <div className="grid h-10 w-10 place-items-center rounded-full bg-gradient-to-br from-accent-200 to-accent-500 text-[15px] font-semibold text-[#241b0c]">
-            你
+    <aside aria-label="会话列表" className="flex w-full shrink-0 flex-col bg-panel/45 md:w-[272px] md:border-r md:border-border/75 lg:w-[308px]">
+      <div className="px-4 pb-2 pt-4">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <h1 className="display text-[22px] font-medium">会话</h1>
+          <div className="ml-auto flex flex-wrap gap-1.5">
+            <Link to="/personas/new" className="btn-ghost h-8 gap-1 px-2 text-xs" title="创建角色"><Plus size={14} />新角色</Link>
+            <button className="btn-outline h-8 gap-1 px-2 text-xs" onClick={() => onCreate(tab === 'script' ? 'script' : 'group')}>
+              <Users size={14} />新建房间
+            </button>
           </div>
-          <span className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-surface bg-success" />
         </div>
-        <div className="min-w-0 flex-1">
-          <p className="truncate text-[13px] text-bright">你</p>
-          <p className="text-[10px] text-muted">在线 · {totalUnread > 0 ? `${totalUnread} 条未读` : '一切安静'}</p>
-        </div>
-        <button className="btn-icon h-7 w-7" aria-label="通知"><Bell size={14} /></button>
-        <button className="btn-icon h-7 w-7" aria-label="设置" onClick={onOpenSettings}><Settings2 size={14} /></button>
-      </div>
-
-      {/* Search */}
-      <div className="px-3 pb-3">
         <div className="relative">
-          <Search size={13} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted" />
-          <input
-            value={query}
-            onChange={e => setQuery(e.target.value)}
-            placeholder="搜索会话、角色或房间"
-            className="input h-8 bg-veil/[0.03] pl-8 text-[11.5px]"
-            aria-label="搜索会话"
-          />
+          <Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted" />
+          <input value={query} onChange={e => setQuery(e.target.value)} placeholder="筛选角色、房间或最近消息"
+            className="input h-9 bg-veil/[0.03] pl-9 pr-8 text-[13px]" aria-label="搜索会话" />
+          {query && <button onClick={() => setQuery('')} aria-label="清空搜索" className="absolute inset-y-0 right-0 grid w-9 place-items-center text-muted"><X size={14} /></button>}
+        </div>
+        <div className="mt-3 grid grid-cols-4 gap-1">
+          {tabs.map(([key, label]) => (
+            <button key={key} onClick={() => setTab(key)} aria-pressed={tab === key}
+              className={cn('relative h-9 rounded-md text-[13px] transition-colors', tab === key ? 'text-accent-200' : 'text-muted hover:text-body')}>
+              {tab === key && <motion.span layoutId="chat-tab" className="absolute inset-0 rounded-md bg-accent-300/10"
+                transition={{ type: 'spring', stiffness: 420, damping: 35 }} />}
+              <span className="relative">{label}</span>
+            </button>
+          ))}
         </div>
       </div>
 
-      {/* Tabs */}
-      <div className="flex items-center gap-1 px-3 pb-2">
-        {([['all', '全部'], ['direct', '单聊'], ['group', '群聊'], ['script', '剧本']] as const).map(([k, label]) => (
-          <button
-            key={k}
-            onClick={() => setTab(k)}
-            className={cn('relative rounded-full px-2.5 py-1 text-[11px] transition-colors',
-              tab === k ? 'text-accent-200' : 'text-muted hover:text-body')}
-          >
-            {tab === k && (
-              <motion.span layoutId="chatlist-tab" className="absolute inset-0 rounded-full bg-accent-300/10 ring-1 ring-inset ring-accent-300/20"
-                transition={{ type: 'spring', stiffness: 420, damping: 34 }} />
-            )}
-            <span className="relative">{label}</span>
-          </button>
-        ))}
-      </div>
-
-      {/* Conversations */}
-      <div className="-mr-1 flex-1 overflow-y-auto px-2 pb-2">
-        {filtered.length === 0 && (
-          <p className="px-3 py-8 text-center text-[11px] text-muted">没有匹配的会话</p>
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-3">
+        <RequestState loading={loading} error={error} refresh={refresh} label="正在加载会话" />
+        {!filtered.length && !loading && !error && (
+          <div className="space-y-2 px-3 py-8 text-center text-[13px] text-muted">
+            <p>{convos.length ? '没有匹配的会话' : '还没有会话'}</p>
+            {convos.length > 0 && <button className="btn-ghost btn-sm text-accent-200" onClick={() => { setQuery(''); setTab('all') }}>显示全部</button>}
+          </div>
         )}
         {filtered.map(c => {
           const active = c.id === activeId
+          const draft = drafts[c.id]?.trim()
           return (
-            <motion.button
-              layout
-              key={c.id}
-              onClick={() => onSelect(c.id)}
-              className={cn(
-                'group relative flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2.5 text-left transition-colors',
-                active ? 'bg-accent-300/[0.09]' : 'hover:bg-veil/[0.04]',
-              )}
-            >
-              {active && (
-                <motion.span layoutId="chat-active" className="absolute left-0 top-1/2 h-6 w-[2px] -translate-y-1/2 rounded-full bg-accent-300"
-                  transition={{ type: 'spring', stiffness: 420, damping: 34 }} />
-              )}
+            <button key={c.id} onClick={event => { previousRow.current = event.currentTarget; onSelect(c.id) }}
+              aria-current={active ? 'true' : undefined}
+              className={cn('conversation-row group relative my-0.5 flex w-full items-center gap-3 rounded-md px-3 py-3.5 text-left transition-colors',
+                active ? 'bg-accent-300/[0.09]' : 'hover:bg-veil/[0.04]')}>
+              {active && <motion.span layoutId="chat-active" className="absolute inset-y-[30%] left-0 w-[3px] rounded-full bg-accent-300"
+                transition={{ type: 'spring', stiffness: 420, damping: 36 }} />}
               <div className="relative shrink-0">
-                <div className={cn('grid h-10 w-10 place-items-center rounded-full border text-lg',
-                  active ? 'border-accent-300/35 bg-accent-300/[0.08]' : 'border-border bg-field')}>
-                  {c.avatar}
-                </div>
-                {c.online && <span className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-surface bg-success" />}
-                {c.type !== 'persona' && (
-                  <span className="absolute -right-1 -top-1 rounded-full border border-border bg-raised px-1 py-[1px] text-[8px] text-muted">
-                    {c.type === 'script' ? '剧' : '群'}
-                  </span>
+                {c.persona ? <Avatar id={c.persona.id} icon={c.avatar} size={46} /> : (
+                  <>
+                    <SceneArt scene={sceneOf(c)} className="h-[46px] w-[46px] rounded-[15px] border border-border" />
+                    <Avatar icon={c.avatar} size={23} className="absolute -bottom-1 -left-1 ring-1 ring-panel" />
+                  </>
                 )}
+                {c.group?.live && <span title="演绎中" className="absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-panel bg-aurora" />}
               </div>
               <div className="min-w-0 flex-1">
-                <div className="flex items-baseline gap-2">
-                  <span className={cn('truncate text-[12.5px]', active ? 'text-bright' : 'text-body/90')}>{c.name}</span>
-                  <span className="ml-auto shrink-0 font-mono text-[9.5px] text-muted/60">
-                    {relativeTime(c.lastAt, now)}
-                  </span>
+                <div className="flex items-baseline gap-1.5">
+                  <span className={cn('truncate text-[14px] font-medium', active ? 'text-bright' : 'text-body')}>{c.name}</span>
+                  {c.group && <span className="shrink-0 text-[10px] text-muted">{c.type === 'script' ? '剧本' : '群聊'}</span>}
+                  <span className="ml-auto shrink-0 text-[11px] tabular-nums text-muted">{dateLabel(c.lastAt)}</span>
                 </div>
-                <div className="mt-0.5 flex items-center gap-1.5">
-                  <p className="truncate text-[10.5px] text-muted/70">{c.lastText || c.subtitle}</p>
-                  {c.unread > 0 && (
-                    <span className="ml-auto grid h-4 min-w-4 shrink-0 place-items-center rounded-full bg-accent-300 px-1 text-[9px] font-semibold text-[#241b0c]">
+                <div className="mt-1 flex items-center gap-1.5">
+                  <p className="truncate text-[12px] text-muted">
+                    {draft ? <><span className="text-warning">[草稿] </span>{draft}</> : c.lastText || c.subtitle}
+                  </p>
+                  {!active && c.unread > 0 && (
+                    <span className="ml-auto grid h-4 min-w-4 shrink-0 place-items-center rounded-full bg-ember px-1 text-[10px] text-white">
                       {c.unread > 99 ? '99+' : c.unread}
                     </span>
                   )}
                 </div>
               </div>
-            </motion.button>
+            </button>
           )
         })}
       </div>
 
-      {/* Footer */}
-      <div className="border-t border-border/60 px-4 py-3">
-        <p className="flex items-center gap-1.5 text-[10px] text-muted/70">
-          <Sparkles size={11} className="text-accent-300" /> AI 角色正在房间里自己聊天
-        </p>
-        <div className="mt-2 flex items-center gap-2">
-          <button className="btn-ghost h-7 flex-1 justify-start px-2 text-[10.5px]" onClick={() => setTab('group')}>
-            <UserPlus size={11} /> 查看全部群聊
-          </button>
-          <button className="btn-ghost h-7 px-2 text-[10.5px]" aria-label="置顶会话"><Pin size={11} /></button>
+      <div className="shrink-0 border-t border-border/60 px-4 py-3.5">
+        <div className="flex items-center gap-2 text-[13px] text-body">
+          <Sparkles size={15} className="text-accent-300" /> 房间自动演绎
+          <span className="ml-auto" />
+          {live.error ? <button className="text-xs text-ember" onClick={live.refresh}>重试</button>
+            : <Switch label="房间自动演绎" checked={!!live.data} disabled={saving || live.loading} onChange={updateLive} />}
         </div>
       </div>
     </aside>
   )
-}
-
-function relativeTime(iso: string, now: number) {
-  const diff = Math.max(0, now - +new Date(iso))
-  const min = Math.floor(diff / 60000)
-  if (min < 1) return '刚刚'
-  if (min < 60) return `${min} 分钟`
-  const d = new Date(iso)
-  const sameDay = d.toDateString() === new Date().toDateString()
-  if (sameDay) return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
-  return d.toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' })
-}
-
-export type { Tab }
+})

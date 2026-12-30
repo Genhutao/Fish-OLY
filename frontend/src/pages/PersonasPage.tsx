@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { motion } from 'framer-motion'
 import { ArrowUpRight, Compass, Plus, Search, Sparkles, Users } from 'lucide-react'
 import { api, type AppStats, type Persona } from '../bridge'
+import { Avatar, SceneArt } from '../components/Artwork'
+import { RequestState, useRemote } from '../components/remote'
 import { Button, EmptyState, Meter, PageHeader, cn } from '../components/ui'
 
 const MOOD_LABEL: Record<string, string> = {
@@ -13,68 +15,27 @@ const MOOD_DOT: Record<string, string> = {
   angry: 'bg-mood-angry', tired: 'bg-mood-tired', neutral: 'bg-mood-neutral',
 }
 
-function Constellation({ count }: { count: number }) {
-  const stars = useMemo(() => {
-    const pts: { x: number; y: number; r: number; d: number }[] = []
-    for (let i = 0; i < 16; i++) {
-      const a = i * 2.399963
-      const rad = 8 + (i / 16) * 40
-      pts.push({
-        x: 50 + Math.cos(a) * rad * 1.55,
-        y: 50 + Math.sin(a) * rad * 0.85,
-        r: i % 5 === 0 ? 1.5 : 0.9,
-        d: (i % 7) * 0.45,
-      })
-    }
-    return pts
-  }, [])
-  const links = [[0, 4], [4, 7], [7, 12], [12, 15], [2, 5], [5, 9], [9, 14], [3, 8], [8, 11]]
-  return (
-    <svg viewBox="0 0 100 66" className="h-full w-full text-accent-300" aria-hidden>
-      {links.map(([a, b], i) => (
-        <line
-          key={i}
-          x1={stars[a].x} y1={stars[a].y} x2={stars[b].x} y2={stars[b].y}
-          stroke="currentColor" strokeWidth="0.18" strokeOpacity="0.3"
-        />
-      ))}
-      {stars.map((s, i) => (
-        <g key={i} className="animate-twinkle" style={{ animationDelay: `${s.d}s`, animationDuration: `${4 + (i % 4)}s` }}>
-          <circle cx={s.x} cy={s.y} r={s.r * 3.6} fill="currentColor" opacity={0.12} />
-          <circle cx={s.x} cy={s.y} r={s.r} fill="currentColor" />
-        </g>
-      ))}
-      {count > 0 && (
-        <g fill="none" stroke="currentColor">
-          <circle cx="50" cy="33" r="9" strokeOpacity="0.32" strokeWidth="0.25" />
-          <circle cx="50" cy="33" r="14" strokeOpacity="0.14" strokeWidth="0.2" />
-        </g>
-      )}
-    </svg>
-  )
-}
-
 function ObservationPanel({ stats }: { stats: AppStats | null }) {
   const nav = useNavigate()
   const roaming = stats?.roaming ?? 0
   return (
-    <section className="hero-panel relative mb-7 overflow-hidden rounded-lg border border-border">
-      <div className="pointer-events-none absolute inset-y-0 right-0 w-[42%] opacity-60"
-        style={{ maskImage: 'linear-gradient(to right, transparent, black 35%)', WebkitMaskImage: 'linear-gradient(to right, transparent, black 35%)' }}>
-        <Constellation count={stats?.personas ?? 0} />
+    <section className="hero-panel relative mb-7 hidden overflow-hidden rounded-lg border border-border md:block">
+      <div className="pointer-events-none absolute inset-y-0 right-0 hidden w-[53%] opacity-90 md:block"
+        style={{ maskImage: 'linear-gradient(to right, transparent, black 82%)', WebkitMaskImage: 'linear-gradient(to right, transparent, black 82%)' }}>
+        <SceneArt className="h-full w-full" />
       </div>
-      <div className="relative p-6">
+      <div className="relative p-4 sm:p-6">
         <div className="max-w-lg">
           <div className="mb-2 flex items-center gap-2 text-[10.5px] tracking-[0.14em] text-muted/80">
-            <Sparkles size={11} className="text-accent-300" /> 今晚的观测
+            <Sparkles size={11} className="text-accent-300" /> 角色近况
           </div>
           <p className="display text-[21px] leading-snug">
             {roaming > 0
-              ? <>此刻有 {roaming} 位角色在场景里走动。</>
-              : <>夜色安静，角色们各自停在自己的位置。</>}
+              ? <>{roaming} 位角色已进入漫游场景。</>
+              : <>漫游场景暂时无人停留。</>}
           </p>
           <p className="mt-2 text-[12px] leading-relaxed text-muted">
-            人设会随对话与漫游缓慢变化。打开漫游，让他们自己决定今晚去哪儿。
+            进入漫游，看看他们去了哪里，又留下了哪些记忆。
           </p>
           <div className="mt-4 flex items-center gap-3">
             <Button variant="outline" size="sm" icon={<Compass size={13} />} onClick={() => nav('/roam')}>
@@ -104,19 +65,13 @@ function ObservationPanel({ stats }: { stats: AppStats | null }) {
 }
 
 function PersonaCard({ p, index }: { p: Persona; index: number }) {
-  const nav = useNavigate()
   const ring = Math.max(0, Math.min(1, (p.affection + 10) / 20))
   return (
     <motion.article
       initial={{ opacity: 0, y: 8 }}
       animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.28, delay: index * 0.04, ease: [0.16, 1, 0.3, 1] }}
-      className="card card-hover group relative cursor-pointer overflow-hidden p-5"
-      onClick={() => nav(`/personas/${p.id}`)}
-      role="link"
-      tabIndex={0}
-      onKeyDown={e => { if (e.key === 'Enter') nav(`/personas/${p.id}`) }}
-      aria-label={`打开${p.name}的对话`}
+      transition={{ duration: 0.28, delay: Math.min(index, 6) * 0.04, ease: [0.16, 1, 0.3, 1] }}
+      className="card card-hover group relative min-w-0 overflow-hidden p-4 sm:p-5"
     >
       <div className="flex items-start gap-4">
         <div
@@ -125,18 +80,18 @@ function PersonaCard({ p, index }: { p: Persona; index: number }) {
             background: `conic-gradient(#e7c67d ${ring * 360}deg, rgba(241,236,225,0.07) ${ring * 360}deg)`,
           }}
         >
-          <span className="grid h-[46px] w-[46px] place-items-center rounded-full bg-field">{p.avatar || '🌙'}</span>
+          <Avatar id={p.id} icon={p.avatar} size={48} />
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            <h3 className="display truncate text-[18px] leading-tight">{p.name}</h3>
-            <span className="ml-auto flex items-center gap-1.5 text-[10.5px] text-muted">
+            <h3 className="display truncate text-[18px] leading-tight"><Link to={`/personas/${p.id}`} className="after:absolute after:inset-0">{p.name}</Link></h3>
+            <span className="ml-auto flex shrink-0 items-center gap-1.5 text-[11px] text-muted">
               <span className={cn('h-1.5 w-1.5 rounded-full', MOOD_DOT[p.mood] || 'bg-muted')} />
               {MOOD_LABEL[p.mood] || p.mood}
             </span>
           </div>
           <p className="quote mt-1 truncate text-[12px]">「{p.coreAnchor || '尚未设定核心锚点'}」</p>
-          <p className="mt-2 line-clamp-2 text-[12px] leading-relaxed text-body/65">{p.description}</p>
+          <p className="mt-2 line-clamp-2 text-[13px] leading-relaxed text-body/90">{p.description}</p>
         </div>
       </div>
 
@@ -151,12 +106,12 @@ function PersonaCard({ p, index }: { p: Persona; index: number }) {
         <span className="font-mono text-[11px] tabular-nums text-body/80">{p.affection.toFixed(1)}</span>
       </div>
 
-      <div className="mt-4 flex items-center justify-between border-t border-border/70 pt-3">
+      <div className="relative mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-3">
         <span className="text-[10.5px] text-muted/60">
           v{p.evoVersion} · {(p.skillIds || []).length} 个技能
         </span>
         <div className="flex items-center gap-1">
-          <Link to={`/personas/${p.id}`} className="btn-ghost btn-sm text-[11.5px]">
+          <Link to={'/chat?c=' + encodeURIComponent('p:' + p.id)} className="btn-outline btn-sm text-[12px]">
             对话 <ArrowUpRight size={12} />
           </Link>
           <Link to={`/memory/${p.id}`} className="btn-ghost btn-sm text-[11.5px]">记忆</Link>
@@ -167,16 +122,14 @@ function PersonaCard({ p, index }: { p: Persona; index: number }) {
 }
 
 export function PersonasPage() {
-  const [personas, setPersonas] = useState<Persona[]>([])
-  const [stats, setStats] = useState<AppStats | null>(null)
+  const remote = useRemote('personas', ['personas', 'chat', 'library'], api.listPersonas)
+  const statistics = useRemote('stats', ['personas', 'memory', 'community', 'roam', 'chat'], api.getStats)
+  const personas = remote.data || []
   const [query, setQuery] = useState('')
   const [tag, setTag] = useState('')
   const [sort, setSort] = useState<'recent' | 'affection' | 'name'>('recent')
 
-  useEffect(() => {
-    api.listPersonas().then(list => setPersonas(list || [])).catch(console.error)
-    api.getStats().then(setStats).catch(console.error)
-  }, [])
+
 
   const tags = useMemo(() => {
     const set = new Set<string>()
@@ -199,29 +152,30 @@ export function PersonasPage() {
   return (
     <div className="mx-auto max-w-[1120px] px-8 py-7">
       <PageHeader
-        title="人设"
-        subtitle="为你的 OC 建立可被记住的人格：七维属性、核心锚点，以及会被对话改写的心情。"
-        actions={<Link to="/personas/new"><Button icon={<Plus size={15} />}>新建人设</Button></Link>}
+        title="角色档案"
+        subtitle="查看设定，整理记忆，或继续上次的对话。"
+        actions={<Link to="/personas/new" className="btn-primary"><Plus size={15} />新建角色</Link>}
         aside={<span className="tag tag-gold">{personas.length} 位</span>}
       />
 
-      <ObservationPanel stats={stats} />
+      <RequestState {...remote} label="正在读取角色列表" />
+      {statistics.data && <ObservationPanel stats={statistics.data} />}
 
       <div className="mb-5 flex flex-wrap items-center gap-2">
-        <div className="relative w-[240px]">
+        <div className="relative min-w-[130px] flex-1 sm:w-[240px] sm:flex-none">
           <Search size={13} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted" />
           <input
             className="input pl-8"
-            placeholder="搜索名字、设定或标签"
+            placeholder="搜索角色或标签"
             value={query}
             onChange={e => setQuery(e.target.value)}
             aria-label="搜索人设"
           />
         </div>
-        <div className="flex flex-1 flex-wrap items-center gap-1.5">
+        <div className="order-last flex w-full items-center gap-1.5 overflow-x-auto pb-1 xl:order-none xl:w-auto xl:flex-1 xl:flex-wrap">
           <button
             onClick={() => setTag('')}
-            className={cn('h-7 rounded-full border px-3 text-[11.5px] transition-colors',
+            className={cn('h-8 shrink-0 rounded-full border px-3 text-xs transition-colors',
               !tag ? 'border-accent-300/40 bg-accent-300/10 text-accent-200' : 'border-border text-muted hover:text-body')}
           >
             全部
@@ -230,7 +184,7 @@ export function PersonasPage() {
             <button
               key={t}
               onClick={() => setTag(tag === t ? '' : t)}
-              className={cn('h-7 rounded-full border px-3 text-[11.5px] transition-colors',
+              className={cn('h-8 shrink-0 rounded-full border px-3 text-xs transition-colors',
                 tag === t ? 'border-accent-300/40 bg-accent-300/10 text-accent-200' : 'border-border text-muted hover:text-body')}
             >
               {t}
@@ -240,7 +194,7 @@ export function PersonasPage() {
         <select
           value={sort}
           onChange={e => setSort(e.target.value as typeof sort)}
-          className="input h-8 w-[116px] text-[11.5px]"
+          className="input w-[101px] text-xs"
           aria-label="排序"
         >
           <option value="recent">最近更新</option>
@@ -249,12 +203,12 @@ export function PersonasPage() {
         </select>
       </div>
 
-      {shown.length === 0 ? (
+      {!remote.data ? null : shown.length === 0 ? (
         <EmptyState
           icon={<Users size={20} />}
           title={personas.length ? '没有匹配的人设' : '还没有人设'}
-          description={personas.length ? '换个关键词或清空标签筛选试试。' : '从一段文字、一张设定图，或一个核心锚点开始。'}
-          action={<Link to="/personas/new"><Button size="sm" icon={<Plus size={13} />}>新建人设</Button></Link>}
+          description={personas.length ? '换个关键词或清空标签筛选试试。' : '写下几句设定，或者从故事片段提取角色。'}
+          action={<Link to="/personas/new" className="btn-primary"><Plus size={13} />新建角色</Link>}
         />
       ) : (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">

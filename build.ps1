@@ -1,54 +1,66 @@
-# OLY Persona — Windows build (PowerShell)
-# Usage:  pwsh -File .\build.ps1            # build bin/oly-persona.exe
-#         pwsh -File .\build.ps1 -Target linux
-#
-# Uses a project-local Go toolchain if present (..\.gotool\go), otherwise `go`
-# from PATH. Frontend is built with pnpm when available, else Vite directly.
+# Thin clients only. Build and serve the React app from the OLY server.
+[CmdletBinding()]
 param(
-    [ValidateSet('windows', 'linux')]
-    [string]$Target = 'windows'
+    [ValidateSet('windows', 'linux', 'android')] [string]$Target = 'windows',
+    [ValidateSet('amd64', 'arm64')] [string]$Arch = 'amd64',
+    [string]$Server = $env:OLY_SERVER,
+    [switch]$Release,
+    [switch]$SkipDeb
 )
 
 $ErrorActionPreference = 'Stop'
-$root = Split-Path $PSScriptRoot -Parent
-$proj = $PSScriptRoot
+$bin = Join-Path $PSScriptRoot 'bin'
+New-Item -ItemType Directory -Path $bin -Force | Out-Null
+if ($Server -and $Server -cnotmatch '\A(?:https://[a-zA-Z0-9.\[\]:-]+|http://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?)/?\z') {
+    throw 'Set -Server to an HTTPS origin or a loopback HTTP origin with no path or credentials.'
+}
+if ($Release -and $Server -cnotmatch '^https://') { throw 'Release builds require -Server https://...' }
 
-$go = Join-Path $root '.gotool\go\bin\go.exe'
-if (-not (Test-Path $go)) { $go = (Get-Command go -ErrorAction SilentlyContinue).Source }
-if (-not $go) { throw 'Go toolchain not found (set GOROOT or install Go)' }
-
-if (Test-Path (Join-Path $root '.gotool\go')) { $env:GOROOT = Join-Path $root '.gotool\go' }
-$env:GOPATH = if ($env:GOPATH) { $env:GOPATH } else { Join-Path $root '.gopath' }
-$env:GOMODCACHE = if ($env:GOMODCACHE) { $env:GOMODCACHE } else { Join-Path $root '.gomodcache' }
-$env:GOCACHE = if ($env:GOCACHE) { $env:GOCACHE } else { Join-Path $root '.gocache' }
-$env:CGO_ENABLED = '0'
-
-Write-Host '==> Building frontend…'
-Push-Location (Join-Path $proj 'frontend')
-try {
-    $pnpm = Join-Path (Split-Path (Get-Command node).Source) 'pnpm.cmd'
-    if (Test-Path $pnpm) {
-        & $pnpm build
-    } else {
-        & node 'node_modules/vite/bin/vite.js' build
+if ($Target -eq 'android') {
+    $variant = if ($Release) { 'Release' } else { 'Debug' }
+    $flavor = $variant.ToLowerInvariant()
+    $gradleArgs = @('--no-daemon', "assemble$variant", "test$($variant)UnitTest")
+    if ($Server) { $gradleArgs += "-PolyServer=$Server" }
+    $localTools = Join-Path $PSScriptRoot '.tools\mobile'
+    $oldSDK, $oldAndroidHome, $oldGradleHome = $env:ANDROID_HOME, $env:ANDROID_USER_HOME, $env:GRADLE_USER_HOME
+    Push-Location (Join-Path $PSScriptRoot 'platform\android')
+    try {
+        if (-not $env:ANDROID_HOME -and -not $env:ANDROID_SDK_ROOT -and
+            -not (Test-Path 'local.properties') -and
+            (Test-Path (Join-Path $localTools 'sdk\build-tools\35.0.0\aapt2.exe'))) {
+            $env:ANDROID_HOME = Join-Path $localTools 'sdk'
+            if (-not $oldAndroidHome) { $env:ANDROID_USER_HOME = Join-Path $localTools 'androidhome' }
+            if (-not $oldGradleHome) { $env:GRADLE_USER_HOME = Join-Path $localTools 'gradle' }
+        }
+        & .\gradlew.bat @gradleArgs
+        if ($LASTEXITCODE -ne 0) { throw 'Android build failed' }
+        $artifacts = @(Get-ChildItem -Path "build\outputs\apk\$flavor" -Filter '*.apk' -File)
+        if ($artifacts.Count -ne 1) { throw 'Expected exactly one APK. Clean stale outputs in platform/android/build.' }
+        $suffix = if ($artifacts[0].Name -like '*-unsigned.apk') { '-unsigned' } else { '' }
+        $out = Join-Path $bin "oly-persona-$flavor$suffix.apk"
+        Copy-Item -LiteralPath $artifacts[0].FullName -Destination $out -Force
+    } finally {
+        $env:ANDROID_HOME, $env:ANDROID_USER_HOME, $env:GRADLE_USER_HOME = $oldSDK, $oldAndroidHome, $oldGradleHome
+        Pop-Location
     }
-    if ($LASTEXITCODE -ne 0) { throw 'frontend build failed' }
-} finally { Pop-Location }
-
-Write-Host "==> Building $Target/amd64…"
-$ldflags = '-w -s'
-$out = 'bin/oly-persona'
-if ($Target -eq 'windows') {
-    $ldflags += ' -H windowsgui'
-    $out += '.exe'
+} else {
+    $out = Join-Path $bin $(if ($Target -eq 'windows') { 'oly-persona.exe' } else { 'oly-persona' })
+    $flags = '-s -w'
+    if ($Target -eq 'windows') { $flags += ' -H windowsgui' }
+    if ($Server) { $flags += " -X main.defaultServer=$Server" }
+    $oldTarget, $oldArch, $oldCgo = $env:GOOS, $env:GOARCH, $env:CGO_ENABLED
+    Push-Location (Join-Path $PSScriptRoot 'platform\desktop')
+    try {
+        $env:GOOS, $env:GOARCH, $env:CGO_ENABLED = $Target, $Arch, '0'
+        & go build -mod=readonly -trimpath -ldflags $flags -o $out .
+        if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed' }
+    } finally {
+        $env:GOOS, $env:GOARCH, $env:CGO_ENABLED = $oldTarget, $oldArch, $oldCgo
+        Pop-Location
+    }
+    if ($Target -eq 'linux' -and -not $SkipDeb) {
+        & python (Join-Path $PSScriptRoot 'platform\linux\package.py') $Arch
+        if ($LASTEXITCODE -ne 0) { throw 'Debian packaging failed' }
+    }
 }
-$env:GOOS = $Target
-$env:GOARCH = 'amd64'
-try {
-    & $go build -tags desktop,production -trimpath -ldflags $ldflags -o $out .
-    if ($LASTEXITCODE -ne 0) { throw 'go build failed' }
-} finally {
-    Remove-Item Env:GOOS -ErrorAction SilentlyContinue
-    Remove-Item Env:GOARCH -ErrorAction SilentlyContinue
-}
-Write-Host "==> Done: $out"
+Get-FileHash -Algorithm SHA256 -LiteralPath $out | Format-List Path,Hash

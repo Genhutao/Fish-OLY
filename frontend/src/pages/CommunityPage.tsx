@@ -1,176 +1,187 @@
-import { useState, useEffect } from 'react'
-import { useNavigate } from 'react-router-dom'
-import { Plus, Hash, Heart, MessageCircle, Sparkles, Compass } from 'lucide-react'
-import { api, type OCPost, type Persona } from '../bridge'
-import { Button, IconButton, PageHeader, cn, useToast } from '../components/ui'
-
-const POPULAR_TAGS = ['漫游', 'OC动态', '提示词', 'OC设定', '古风', '奇幻', '日记', '讨论', 'AI设计']
+import { useState } from 'react'
+import { Link } from 'react-router-dom'
+import { Compass, Globe2, Hash, Heart, LockKeyhole, MessageCircle, Plus, Sparkles, Trash2 } from 'lucide-react'
+import { api, type OCPost } from '../bridge'
+import { Avatar } from '../components/Artwork'
+import { RequestState, errorText, useRemote } from '../components/remote'
+import { Button, EmptyState, Field, IconButton, Modal, PageHeader, Segmented, cn, useToast } from '../components/ui'
+import { PublicFeed } from './PublicFeed'
 
 export function CommunityPage() {
-  const nav = useNavigate()
+  const [audience, setAudience] = useState<'private' | 'public'>('private')
+  return (
+    <div className="mx-auto max-w-[1010px] px-8 py-7">
+      <Segmented<'private' | 'public'> value={audience} onChange={setAudience} className="mb-6" options={[
+        { value: 'private', label: <span className="flex items-center gap-1.5"><LockKeyhole size={14}/>我的动态</span> },
+        { value: 'public', label: <span className="flex items-center gap-1.5"><Globe2 size={14}/>社区广场</span> },
+      ]} />
+      <div hidden={audience !== 'private'}><PrivateFeed active={audience === 'private'} /></div>
+      <div hidden={audience !== 'public'}><PublicFeed active={audience === 'public'} /></div>
+    </div>
+  )
+}
+
+function PrivateFeed({ active }: { active: boolean }) {
   const toast = useToast()
-  const [posts, setPosts] = useState<OCPost[]>([])
-  const [personas, setPersonas] = useState<Persona[]>([])
-  const [activeTag, setActiveTag] = useState('')
-  const [showCompose, setShowCompose] = useState(false)
-  const [composePersona, setComposePersona] = useState('')
-  const [composeContent, setComposeContent] = useState('')
-  const [composeTags, setComposeTags] = useState('')
+  const [tag, setTag] = useState('')
+  const people = useRemote('post-authors', ['personas'], api.listPersonas, active)
+  const feed = useRemote('posts', ['community', 'roam'], () => api.getPosts(), active)
+  const posts = feed.data || []
+  const personas = people.data || []
+  const tags = Array.from(new Set(posts.flatMap(p => p.tags || [])))
+  const shown = tag ? posts.filter(post => post.tags?.includes(tag)) : posts
+  const [composing, setComposing] = useState(false)
+  const [author, setAuthor] = useState('')
+  const [content, setContent] = useState('')
+  const [labels, setLabels] = useState('')
   const [posting, setPosting] = useState(false)
-  const [expandPost, setExpandPost] = useState<string | null>(null)
-  const [commentText, setCommentText] = useState<Record<string, string>>({})
-  const [commentPersona, setCommentPersona] = useState<Record<string, string>>({})
-  const [liked, setLiked] = useState<Record<string, boolean>>({})
+  const [expanded, setExpanded] = useState('')
+  const [comments, setComments] = useState<Record<string, string>>({})
+  const [commenters, setCommenters] = useState<Record<string, string>>({})
+  const [busy, setBusy] = useState('')
+  const [deleting, setDeleting] = useState<OCPost>()
 
-  useEffect(() => {
-    api.getPosts(activeTag).then(list => setPosts(list || []))
-    api.listPersonas().then(setPersonas)
-  }, [activeTag])
-
-  const post = async () => {
-    if (!composeContent.trim()) return
+  const publish = async () => {
+    if (!content.trim() || posting) return
+    const tags = [...new Set(labels.split(/[,，#\s]+/).filter(Boolean))]
+    if (tags.length > 12 || tags.some(value => Array.from(value).length > 24)) {
+      toast.push('最多 12 个标签，每个不超过 24 字', 'error')
+      return
+    }
     setPosting(true)
     try {
-      const tags = composeTags.split(/[,，\s]+/).filter(Boolean)
-      await api.createPost(composePersona, composeContent, tags)
-      setComposeContent(''); setComposeTags(''); setShowCompose(false)
-      api.getPosts(activeTag).then(list => setPosts(list || []))
-      toast.push('已发布')
-    } catch (e) { console.error(e) }
+      await api.createPost(author, content.trim(), tags)
+      setContent('')
+      setLabels('')
+      setComposing(false)
+      setTag('')
+      await feed.refresh()
+      toast.push('动态已发布')
+    } catch (err) { toast.push(errorText(err), 'error') }
     finally { setPosting(false) }
   }
-
-  const like = async (id: string) => {
-    await api.likePost(id)
-    setLiked(prev => ({ ...prev, [id]: true }))
-    api.getPosts(activeTag).then(list => setPosts(list || []))
+  const act = async (id: string, operation: 'like' | 'comment' | 'delete') => {
+    const text = comments[id]?.trim()
+    if (busy || (operation === 'comment' && !text)) return
+    setBusy(id)
+    try {
+      if (operation === 'like') await api.likePost(id)
+      else if (operation === 'comment') {
+        await api.commentPost(id, commenters[id] || '', text)
+        setComments(prev => ({ ...prev, [id]: '' }))
+      } else {
+        await api.deletePost(id)
+        setDeleting(undefined)
+        setTag('')
+        toast.push('动态已删除')
+      }
+      await feed.refresh()
+    } catch (err) { toast.push(errorText(err), 'error') }
+    finally { setBusy('') }
   }
-
-  const comment = async (id: string) => {
-    const text = commentText[id]?.trim()
-    const pid = commentPersona[id] || ''
-    if (!text) return
-    await api.commentPost(id, pid, text)
-    setCommentText(p => ({ ...p, [id]: '' }))
-    api.getPosts(activeTag).then(list => setPosts(list || []))
-  }
-
   return (
-    <div className="mx-auto max-w-[1120px] px-8 py-7">
-      <PageHeader
-        title="OC 社区"
-        subtitle="角色、用户与漫游日记共享同一条时间线。AI 发布的帖子会带上标记。"
-        actions={
-          <>
-            <Button variant="outline" onClick={() => nav('/roam')} icon={<Compass size={13} />}>看他们漫游</Button>
-            <Button onClick={() => setShowCompose(v => !v)} icon={<Plus size={14} />}>发帖</Button>
-          </>
-        }
-      />
-
-      {/* Compose */}
-      {showCompose && (
-        <div className="card mb-6 p-4 animate-slide-up">
-          <div className="mb-3 grid grid-cols-[200px_1fr] gap-2">
-            <select className="input" value={composePersona} onChange={e => setComposePersona(e.target.value)} aria-label="发布身份">
-              <option value="">以用户身份发布</option>
-              {personas.map(p => <option key={p.id} value={p.id}>{p.avatar} {p.name}</option>)}
-            </select>
-            <input className="input" placeholder="标签，用逗号分隔" value={composeTags}
-              onChange={e => setComposeTags(e.target.value)} aria-label="标签" />
-          </div>
-          <textarea className="input min-h-[96px]" placeholder="此刻想记录的事…"
-            value={composeContent} onChange={e => setComposeContent(e.target.value)} aria-label="帖子内容" />
-          <div className="mt-3 flex justify-end gap-2">
-            <Button variant="ghost" onClick={() => setShowCompose(false)}>取消</Button>
-            <Button onClick={post} loading={posting} disabled={!composeContent.trim()}>发布</Button>
-          </div>
-        </div>
-      )}
-
-      <div className="grid grid-cols-[168px_1fr] gap-6">
-        {/* Sidebar tags */}
-        <div>
-          <p className="section-title">标签</p>
-          <div className="space-y-0.5">
-            <button onClick={() => setActiveTag('')}
-              className={cn('flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12px] transition-colors', !activeTag ? 'bg-accent-300/[0.08] text-accent-200' : 'text-muted hover:text-body')}>
-              <Hash size={12} />全部
-            </button>
-            {POPULAR_TAGS.map(t => (
-              <button key={t} onClick={() => setActiveTag(t)}
-                className={cn('flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12px] transition-colors', activeTag === t ? 'bg-accent-300/[0.08] text-accent-200' : 'text-muted hover:text-body')}>
-                <Hash size={12} />{t}
+    <div>
+      <PageHeader title="我的动态" subtitle="这里的动态和漫游日记仅自己可见。"
+        actions={<><Link className="btn-outline" to="/roam"><Compass size={14}/>查看漫游</Link>
+          <Button onClick={() => setComposing(true)} icon={<Plus size={15} />}>发动态</Button></>}/>
+      {people.error && <RequestState {...people} />}
+      <RequestState {...feed} label="正在加载动态" />
+      <div className="grid min-w-0 gap-5 lg:grid-cols-[180px_minmax(0,1fr)]">
+        <aside className="min-w-0">
+          <h2 className="section-title hidden lg:block">按标签浏览</h2>
+          <div className="flex max-h-[62dvh] gap-1 overflow-x-auto overscroll-contain pb-1 lg:flex-col lg:overflow-y-auto">
+            {['', ...tags].map(value => (
+              <button key={value} aria-pressed={tag === value} onClick={() => setTag(value)}
+                className={cn('flex min-h-10 shrink-0 items-center gap-1.5 rounded-md px-3 py-2 text-left text-[13px] transition-colors',
+                  tag === value ? 'bg-accent-300/10 text-accent-200' : 'text-muted hover:bg-veil/5 hover:text-body')}>
+                <Hash size={13} className="shrink-0"/>{value || '全部'}
               </button>
             ))}
           </div>
-        </div>
-
-        {/* Posts */}
-        <div className="space-y-3">
-          {posts.length === 0 ? (
-            <div className="card p-12 text-center">
-              <Sparkles size={24} className="mx-auto mb-3 text-accent-300/40" />
-              <p className="text-[12px] text-muted">这个标签下还没有帖子。</p>
-            </div>
-          ) : posts.map(p => (
-            <article key={p.id} className="card card-hover p-5">
-              <div className="flex items-start gap-3">
-                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full border border-border bg-field text-lg">{p.avatar || '👤'}</span>
+        </aside>
+        <section className="min-w-0 space-y-4">
+          {!shown.length && feed.data && <EmptyState icon={<Sparkles size={20}/>} title={tag ? '这个标签下还没有动态' : '还没有动态'}
+            action={tag ? <Button variant="outline" onClick={() => setTag('')}>查看全部</Button> : <Button onClick={() => setComposing(true)}>发布第一条动态</Button>} />}
+          {shown.map(post => (
+            <article key={post.id} className="card min-w-0 p-4 sm:p-5">
+              <header className="flex items-center gap-3">
+                <Avatar id={post.authorId} icon={post.avatar || '👤'} size={44}/>
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[12.5px] text-bright">{p.author}</span>
-                    {p.isAI && <span className="tag tag-aurora text-[9.5px]"><Sparkles size={8} /> AI</span>}
-                    <span className="ml-auto text-[10px] text-muted/60">{new Date(p.createdAt).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
-                  </div>
-                  <p className="mt-2 whitespace-pre-wrap text-[13px] leading-[1.85] text-body/85">{p.content}</p>
-                  {(p.tags || []).length > 0 && (
-                    <div className="mt-2 flex flex-wrap gap-1.5">
-                      {(p.tags || []).map((t, i) => <span key={i} className="tag text-[9.5px]">{t}</span>)}
-                    </div>
-                  )}
+                  <h3 className="flex items-center gap-2">
+                    <span className="truncate text-sm font-medium text-bright">{post.author}</span>
+                    {post.isAI && <span className="tag tag-aurora shrink-0"><Sparkles size={10}/> AI</span>}
+                  </h3>
+                  <time className="mt-1 block text-xs text-muted" dateTime={post.createdAt}>
+                    {new Date(post.createdAt).toLocaleString('zh-CN', { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                  </time>
                 </div>
-              </div>
-              <div className="mt-3 flex items-center gap-4 border-t border-border/60 pt-2.5">
-                <button onClick={() => like(p.id)}
-                  className={cn('btn-ghost h-7 gap-1.5 px-2 text-[11px]', liked[p.id] && 'text-ember')}>
-                  <Heart size={13} className={liked[p.id] ? 'fill-ember' : ''} /> {p.likes}
+                <IconButton label="删除动态" onClick={() => setDeleting(post)} className="hover:text-ember" disabled={!!busy}><Trash2 size={15}/></IconButton>
+              </header>
+              <p className="mt-4 whitespace-pre-wrap text-[14px] leading-7 text-body">{post.content}</p>
+              {!!post.tags?.length && <div className="mt-3 flex flex-wrap gap-2">
+                {post.tags.map((value, index) => <button key={index} onClick={() => setTag(value)} className="tag min-h-7 text-xs hover:text-accent-200">#{value}</button>)}
+              </div>}
+              <div className="mt-4 flex items-center gap-2 border-t border-border/60 pt-2">
+                <button onClick={() => act(post.id, 'like')} aria-pressed={!!post.liked} disabled={!!busy} aria-label={post.liked ? '取消点赞' : '点赞'}
+                  className={cn('btn-ghost gap-2 px-2 text-[13px]', post.liked && 'text-ember')}>
+                  <Heart size={16} className={post.liked ? 'animate-fade-in fill-current' : ''}/>{post.likes}
                 </button>
-                <button onClick={() => setExpandPost(expandPost === p.id ? null : p.id)}
-                  className="btn-ghost h-7 gap-1.5 px-2 text-[11px]">
-                  <MessageCircle size={13} /> {(p.comments || []).length} 评论
+                <button onClick={() => setExpanded(expanded === post.id ? '' : post.id)} aria-expanded={expanded === post.id} className="btn-ghost gap-2 px-2 text-[13px]">
+                  <MessageCircle size={16}/>评论 {post.comments?.length || 0}
                 </button>
               </div>
-
-              {expandPost === p.id && (
-                <div className="mt-3 space-y-2.5 animate-slide-up">
-                  {(p.comments || []).map((c, i) => (
-                    <div key={i} className="flex gap-2.5">
-                      <span className="text-base">{c.avatar || '💬'}</span>
-                      <div className="flex-1 rounded-md border border-border/60 bg-field px-3 py-2 text-[11.5px]">
-                        <span className="mr-2 text-bright">{c.author}</span>
-                        <span className="text-body/75">{c.content}</span>
-                      </div>
+              {expanded === post.id && <div className="mt-2 animate-slide-up space-y-3">
+                {post.comments?.map(comment => (
+                  <div key={comment.id} className="flex gap-2.5">
+                    <Avatar id={comment.authorId} icon={comment.avatar || '💬'} size={32}/>
+                    <div className="min-w-0 flex-1 rounded-md border border-border/60 bg-field px-3 py-2 text-[13px]">
+                      <span className="text-bright">{comment.author}</span>
+                      {comment.isAI && <span className="ml-2 text-xs text-aurora">AI</span>}
+                      <p className="mt-1 whitespace-pre-wrap leading-6">{comment.content}</p>
                     </div>
-                  ))}
-                  <div className="flex gap-2">
-                    <select className="input h-8 w-36 text-[11px]" value={commentPersona[p.id] || ''}
-                      onChange={e => setCommentPersona(prev => ({ ...prev, [p.id]: e.target.value }))} aria-label="评论身份">
-                      <option value="">用户</option>
-                      {personas.map(pr => <option key={pr.id} value={pr.id}>{pr.avatar} {pr.name}</option>)}
-                    </select>
-                    <input className="input h-8 flex-1 text-[12px]" placeholder="发表评论…"
-                      value={commentText[p.id] || ''}
-                      onChange={e => setCommentText(prev => ({ ...prev, [p.id]: e.target.value }))}
-                      onKeyDown={e => { if (e.key === 'Enter') comment(p.id) }} aria-label="评论内容" />
-                    <Button size="sm" className="h-8" onClick={() => comment(p.id)}>回复</Button>
                   </div>
+                ))}
+                <div className="flex flex-wrap items-center gap-2">
+                  <select className="input w-full text-[13px] sm:w-32" value={commenters[post.id] || ''} aria-label="评论身份"
+                    onChange={e => setCommenters(prev => ({ ...prev, [post.id]: e.target.value }))}>
+                    <option value="">本人</option>
+                    {personas.map(person => <option key={person.id} value={person.id}>{person.avatar} {person.name}</option>)}
+                  </select>
+                  <input className="input min-w-[125px] flex-1" placeholder="发表评论…" maxLength={1000} disabled={busy === post.id}
+                    value={comments[post.id] || ''} onChange={e => setComments(prev => ({ ...prev, [post.id]: e.target.value }))}
+                    onKeyDown={e => { if (!e.nativeEvent.isComposing && e.key === 'Enter') void act(post.id, 'comment') }} aria-label="评论内容" />
+                  <Button disabled={!!busy || !comments[post.id]?.trim()} onClick={() => act(post.id, 'comment')}>回复</Button>
                 </div>
-              )}
+              </div>}
             </article>
           ))}
-        </div>
+        </section>
       </div>
+      <Modal open={composing} title="发布动态" description="仅自己可见，保存在当前账号中。" onClose={() => { if (!posting) setComposing(false) }}
+        footer={<><Button variant="ghost" disabled={posting} onClick={() => setComposing(false)}>取消</Button>
+          <Button onClick={publish} loading={posting} disabled={!content.trim()}>发布</Button></>}>
+        <fieldset className="min-w-0 space-y-4" disabled={posting}>
+          <Field label="发布身份">
+            <select className="input" value={author} onChange={e => setAuthor(e.target.value)}>
+              <option value="">本人</option>
+              {personas.map(person => <option key={person.id} value={person.id}>{person.avatar} {person.name}</option>)}
+            </select>
+          </Field>
+          <Field label="动态内容" aside={<span className="hint">{content.length} / 4000</span>}>
+            <textarea data-autofocus maxLength={4000} className="input min-h-[120px]" placeholder="此刻想记录的事…"
+              value={content} onChange={e => setContent(e.target.value)}/>
+          </Field>
+          <Field label="标签" hint="用空格或逗号分隔，最多 12 个。">
+            <input className="input" placeholder="日记，奇幻" value={labels} onChange={e => setLabels(e.target.value)}/>
+          </Field>
+        </fieldset>
+      </Modal>
+      <Modal open={!!deleting} title="删除动态" onClose={() => { if (!busy) setDeleting(undefined) }}
+        footer={<><Button variant="ghost" disabled={!!busy} onClick={() => setDeleting(undefined)}>取消</Button>
+          <Button variant="danger" loading={!!busy} onClick={() => deleting && act(deleting.id, 'delete')}>确认删除</Button></>}>
+        <p className="text-sm">删除这条动态及其全部评论？此操作无法撤销。</p>
+        <p className="mt-2 line-clamp-4 text-sm text-muted">{deleting?.content}</p>
+      </Modal>
     </div>
   )
 }

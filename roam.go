@@ -235,7 +235,9 @@ func randomOtherScene(current string, scenes []RoamScene) string {
 }
 
 // roamTickLocked advances the world by one tick. Callers must hold a.mu.
-func (a *App) roamTickLocked() {
+func (a *App) roamTickLocked() { a.advanceRoaming(true) }
+
+func (a *App) advanceRoaming(allowRoomActivity bool) {
 	a.ensureRoamLocked()
 	a.roamTicks++
 
@@ -320,8 +322,10 @@ func (a *App) roamTickLocked() {
 			a.roamDiaryPostLocked(p, st)
 		}
 		// Roaming cognition: sometimes the character drifts into a live room.
-		if rand.Float64() < 0.22 {
+		if allowRoomActivity && a.groupsLive && rand.Float64() < 0.22 {
 			a.groupTickLocked()
+			// Bound unsolicited chatter independently of the number of personas.
+			allowRoomActivity = false
 		}
 		st.UpdatedAt = time.Now()
 	}
@@ -342,28 +346,23 @@ func (a *App) roamDiaryPostLocked(p *Persona, st *RoamState) {
 		ID: uuid.New().String(), AuthorID: p.ID,
 		Author: p.Name, Avatar: p.Avatar,
 		Content: content, Tags: []string{"漫游", "OC动态"},
-		Likes: rand.Intn(24), Comments: []OCComment{},
+		Likes: 0, Comments: []OCComment{},
 		CreatedAt: time.Now(), IsAI: true,
 	}
 	a.posts = append([]OCPost{post}, a.posts...)
-	a.addRoamEventLocked(p, st, "post", "在 OC 社区发了一条漫游日记。")
-}
-
-func (a *App) roamLoop(stop chan struct{}, interval int) {
-	ticker := time.NewTicker(time.Duration(interval) * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-stop:
-			return
-		case <-ticker.C:
-			a.mu.Lock()
-			if a.roamRunning {
-				a.roamTickLocked()
+	// Only prune disposable generated diaries; never remove user content.
+	kept, diaries := a.posts[:0], 0
+	for _, post := range a.posts {
+		if post.IsAI && containsString(post.Tags, "漫游") && !post.Liked && len(post.Comments) == 0 {
+			diaries++
+			if diaries > 60 {
+				continue
 			}
-			a.mu.Unlock()
 		}
+		kept = append(kept, post)
 	}
+	a.posts = kept
+	a.addRoamEventLocked(p, st, "post", "在 OC 社区发了一条漫游日记。")
 }
 
 // ─── Roaming APIs ────────────────────────────────────────────────────────────
@@ -377,22 +376,7 @@ func (a *App) GetRoamState() *RoamView {
 func (a *App) SetRoamRunning(running bool) (*RoamView, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if running == a.roamRunning {
-		return a.roamViewLocked(), nil
-	}
-	if running {
-		a.roamRunning = true
-		stop := make(chan struct{})
-		a.roamStop = stop
-		interval := a.roamInterval
-		go a.roamLoop(stop, interval)
-	} else {
-		a.roamRunning = false
-		if a.roamStop != nil {
-			close(a.roamStop)
-			a.roamStop = nil
-		}
-	}
+	a.roamRunning = running
 	return a.roamViewLocked(), nil
 }
 
@@ -406,15 +390,6 @@ func (a *App) SetRoamInterval(seconds int) (*RoamView, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.roamInterval = seconds
-	if a.roamRunning {
-		if a.roamStop != nil {
-			close(a.roamStop)
-			a.roamStop = nil
-		}
-		stop := make(chan struct{})
-		a.roamStop = stop
-		go a.roamLoop(stop, seconds)
-	}
 	return a.roamViewLocked(), nil
 }
 

@@ -1,0 +1,2932 @@
+openapi: 3.1.0
+info:
+  title: OLY Persona 服务接口
+  version: 1.0.0
+  description: |
+    桌面、Android 和浏览器共用同源 HTTP 接口。账户会话由 HttpOnly Cookie 维护。
+    除支付通知外的写操作均要求 X-OLY-Client 为 web，并检查来源。使用 UTF-8 JSON，
+    正文最多 128 KiB，账务接口最多 8 KiB。带生成任务的请求必须传入唯一的 Idempotency-Key。
+    时间字段标记 date-time 时使用 RFC 3339，标记 Unix 秒时使用整数。响应直接返回业务对象。
+    X-Server-Time 为服务端 UTC 时间。X-Seq 属于账户世界版本，消息分页使用 ChatMessage.seq。
+    账号的私有世界彼此隔离。主动发布到广场的内容对其他已登录用户可见。管理员路由额外要求管理员身份。
+servers:
+  - url: /
+security:
+  - Session: []
+  - LocalSession: []
+tags:
+  - { name: system, description: 可用性及实时同步 }
+  - { name: account, description: 账号、会话、密码恢复与数据导出 }
+  - { name: personas, description: 角色、记忆、快照和装备 }
+  - { name: messages, description: 会话、聊天室、历史消息及收藏 }
+  - { name: stories, description: 剧本 }
+  - { name: community, description: 当前账号的动态 }
+  - { name: feed, description: 已登录用户共享的社区广场 }
+  - { name: roam, description: 漫游状态和事件 }
+  - { name: library, description: 技能与预设 }
+  - { name: settings, description: 账号偏好与统计 }
+  - { name: operations, description: 管理与公告 }
+paths:
+  /healthz:
+    get:
+      tags: [system]
+      operationId: health
+      summary: 检查服务及数据库连接
+      security: []
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+        "503":
+          description: 数据库不可用
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+  /v1/stream:
+    get:
+      tags: [system]
+      operationId: watchAccount
+      summary: 订阅当前账号的变更通知
+      description: >-
+        首次连接推送 sync，scope 为 all。收到通知后按 scope 重新请求数据。每 25 秒重新检查会话并发送 ping，会话失效发送 expired 后断开。每个账号最多同时订阅 16 条连接。
+      responses:
+        "200":
+          description: 事件流，data 按 JSON 解析
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            text/event-stream:
+              schema: { type: string }
+              x-events:
+                sync: { $ref: "#/components/schemas/SyncEvent" }
+                ping: { type: integer, format: int64 }
+                expired: { type: boolean, const: true }
+              example: |
+                event: sync
+                data: {"scope":"all","seq":1}
+
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/auth/options:
+    get:
+      tags: [account]
+      operationId: authOptions
+      summary: 查看是否允许注册
+      security: []
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthOptions" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/auth/register:
+    post:
+      tags: [account]
+      operationId: register
+      summary: 注册账号并建立会话
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RegisterInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            Set-Cookie: { $ref: "#/components/headers/Cookie" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Account" }
+        "403": { $ref: "#/components/responses/Failure" }
+        "409": { $ref: "#/components/responses/Failure" }
+        "422": { $ref: "#/components/responses/Failure" }
+        "429": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/auth/login:
+    post:
+      tags: [account]
+      operationId: login
+      summary: 登录并建立会话
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LoginInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            Set-Cookie: { $ref: "#/components/headers/Cookie" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Account" }
+        "401": { $ref: "#/components/responses/Failure" }
+        "422": { $ref: "#/components/responses/Failure" }
+        "429": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/auth/me:
+    get:
+      tags: [account]
+      operationId: currentAccount
+      summary: 读取当前账号
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Account" }
+        default: { $ref: "#/components/responses/Failure" }
+    patch:
+      tags: [account]
+      operationId: updateAccount
+      summary: 修改昵称
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ProfileInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Account" }
+        default: { $ref: "#/components/responses/Failure" }
+    delete:
+      tags: [account]
+      operationId: deleteAccount
+      summary: 注销账号并删除个人世界
+      description: >-
+        校验当前密码后撤销全部会话。删除内容并保留脱敏账务与审计标识。管理员需先撤销管理员权限。
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DeleteAccountInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            Set-Cookie: { $ref: "#/components/headers/Cookie" }
+          content:
+            application/json:
+              schema: { type: boolean }
+        "403": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/auth/logout:
+    post:
+      tags: [account]
+      operationId: logout
+      summary: 注销本次登录
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EmptyInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            Set-Cookie: { $ref: "#/components/headers/Cookie" }
+          content:
+            application/json:
+              schema: { type: boolean }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/auth/sessions:
+    get:
+      tags: [account]
+      operationId: listDevices
+      summary: 查看所有有效登录设备
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/Device" } }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/auth/sessions/{id}:
+    delete:
+      tags: [account]
+      operationId: revokeDevice
+      summary: 撤销其他设备的登录会话
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { type: boolean }
+        "400": { $ref: "#/components/responses/Failure" }
+        "404": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/auth/password:
+    post:
+      tags: [account]
+      operationId: changePassword
+      summary: 修改密码并重新签发当前会话
+      description: >-
+        验证原密码后注销所有旧会话、撤销旧恢复码，返回新的本机 Cookie。
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PasswordInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            Set-Cookie: { $ref: "#/components/headers/Cookie" }
+          content:
+            application/json:
+              schema: { type: boolean }
+        "403": { $ref: "#/components/responses/Failure" }
+        "422": { $ref: "#/components/responses/Failure" }
+        "429": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/auth/recovery:
+    get:
+      tags: [account]
+      operationId: getRecoveryInfo
+      summary: 查询当前账号是否启用恢复码
+      description: 只返回启用状态与签发时间。未启用时 active 为 false，createdAt 为 0。无法再次读取恢复码原文。
+      responses:
+        "200":
+          description: 当前账号的恢复码状态
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecoveryInfo" }
+        "401": { $ref: "#/components/responses/Failure" }
+        "429": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+    post:
+      tags: [account]
+      operationId: rotateRecoveryCode
+      summary: 验证当前密码并签发新的恢复码
+      description: >-
+        每个账号最多保留一个有效恢复码。成功后原码立即失效，只有本次响应包含新码原文。
+        再次提交会重新签发，请勿自动重试。密码不正确返回 403 bad_password。
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RecoveryInput" }
+      responses:
+        "200":
+          description: 新恢复码和签发时间，请立即安全保存
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecoveryCode" }
+        "400": { $ref: "#/components/responses/Failure" }
+        "401": { $ref: "#/components/responses/Failure" }
+        "403": { $ref: "#/components/responses/Failure" }
+        "429": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+    delete:
+      tags: [account]
+      operationId: revokeRecoveryCode
+      summary: 验证当前密码并撤销恢复码
+      description: JSON 正文必须包含当前密码。密码不正确返回 403 bad_password。没有有效恢复码时也可成功。
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RecoveryInput" }
+      responses:
+        "200":
+          description: 已停用恢复码，返回 true
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { type: boolean, const: true }
+        "400": { $ref: "#/components/responses/Failure" }
+        "401": { $ref: "#/components/responses/Failure" }
+        "403": { $ref: "#/components/responses/Failure" }
+        "429": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/auth/reset:
+    post:
+      tags: [account]
+      operationId: resetPassword
+      summary: 使用预先保存的恢复码重设密码
+      description: >-
+        无需登录，不发送邮件。成功后该账号的全部会话和恢复码失效，需使用新密码重新登录。
+        邮箱或恢复码不匹配、恢复码已失效或账号停用时返回 422 invalid_recovery。
+        新密码不符合要求时返回 422 weak_password。请求过于频繁时返回 429。
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ResetInput" }
+      responses:
+        "200":
+          description: 密码重设成功，返回 true，不建立新会话
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { type: boolean, const: true }
+        "400": { $ref: "#/components/responses/Failure" }
+        "422": { $ref: "#/components/responses/Failure" }
+        "429": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/auth/export:
+    get:
+      tags: [account]
+      operationId: exportAccount
+      summary: 下载账号、个人世界与完整消息历史
+      description: >-
+        服务端生成完整 JSON 文件后开始下载，含本人广场内容和点赞记录，history 按序号升序排列。
+        每分钟最多 3 次。不含上游密钥、口令和会话 Cookie。
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            Content-Disposition: { $ref: "#/components/headers/Attachment" }
+            Content-Length:
+              description: 完整 JSON 文件的字节数
+              schema: { type: integer, format: int64, minimum: 1 }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AccountExport" }
+        "409": { $ref: "#/components/responses/Failure" }
+        "429": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/personas:
+    get:
+      tags: [personas]
+      operationId: listPersonas
+      summary: 按创建时间倒序列出角色
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/Persona" } }
+        default: { $ref: "#/components/responses/Failure" }
+    post:
+      tags: [personas]
+      operationId: createPersona
+      summary: 创建角色
+      description: >-
+        每个账号最多 100 位角色。服务器生成 ID 和初始状态。
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PersonaInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Persona" }
+        "409": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/personas/{id}:
+    get:
+      tags: [personas]
+      operationId: getPersona
+      summary: 获取单个角色
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Persona" }
+        default: { $ref: "#/components/responses/Failure" }
+    put:
+      tags: [personas]
+      operationId: updatePersona
+      summary: 保存角色并生成快照
+      description: >-
+        正文 id 必须与路径相同，evoVersion 应取上次读取的版本。冲突返回 stale_persona。好感与情绪由服务端维护。
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Persona" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Persona" }
+        "409": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+    delete:
+      tags: [personas]
+      operationId: deletePersona
+      summary: 删除角色及相关私聊和记忆
+      description: >-
+        仍被剧本引用的角色不能删除。
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: boolean }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/personas/extract:
+    post:
+      tags: [personas]
+      operationId: extractPersona
+      summary: 从文本提取角色草稿
+      description: >-
+        生成结果是未保存草稿，需另行创建角色。
+        请求可选 Accept 为 text/event-stream。开始推流后依次接收零或多条 delta 以及 done 或 error。无增量和已结算请求重放均可直接返回 JSON。
+      parameters:
+        - $ref: "#/components/parameters/Client"
+        - $ref: "#/components/parameters/GenerationKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RawPersona" }
+      responses:
+        "200":
+          description: 完整结果或流式增量
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+            Idempotent-Replay: { $ref: "#/components/headers/Replay" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Persona" }
+            text/event-stream:
+              schema: { type: string }
+              x-events:
+                delta: { type: string }
+                done: { $ref: "#/components/schemas/Persona" }
+                error: { $ref: "#/components/schemas/Error" }
+        "409": { $ref: "#/components/responses/Failure" }
+        "429": { $ref: "#/components/responses/Failure" }
+        "502": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/personas/{id}/prompt:
+    get:
+      tags: [personas]
+      operationId: previewPersonaPrompt
+      summary: 预览服务器装配的角色提示词
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: string }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/personas/{id}/snapshots:
+    get:
+      tags: [personas]
+      operationId: getSnapshots
+      summary: 列出最近的角色快照
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/MemorySnapshot" } }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/personas/{id}/rollback:
+    post:
+      tags: [personas]
+      operationId: rollbackToSnapshot
+      summary: 恢复选定的角色快照
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RollbackInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Persona" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/personas/{id}/memories:
+    get:
+      tags: [personas]
+      operationId: getMemories
+      summary: 列出记忆或按关键词召回
+      description: >-
+        无 q 时按时间倒序返回全部记忆。存在非空 q 时按召回分值排序并限制条数。
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/MemoryQuery"
+        - $ref: "#/components/parameters/MemoryLimit"
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/MemoryEntry" } }
+        default: { $ref: "#/components/responses/Failure" }
+    post:
+      tags: [personas]
+      operationId: addMemory
+      summary: 新增角色记忆
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MemoryInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MemoryEntry" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/personas/{id}/memories/{entry}:
+    delete:
+      tags: [personas]
+      operationId: deleteMemory
+      summary: 删除一条角色记忆
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Entry"
+        - $ref: "#/components/parameters/Client"
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: boolean }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/personas/{id}/preset:
+    put:
+      tags: [personas]
+      operationId: applyPreset
+      summary: 装配或移除预设
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PresetSelection" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Persona" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/personas/{id}/skills:
+    post:
+      tags: [personas]
+      operationId: toggleSkill
+      summary: 切换角色技能的装配状态
+      description: >-
+        每位角色最多装配 12 项技能。
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SkillSelection" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Persona" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/conversations:
+    get:
+      tags: [messages]
+      operationId: listConversations
+      summary: 列出私聊预览和各会话的未读数
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/Conversation" } }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/conversations/{id}/search:
+    post:
+      tags: [messages]
+      operationId: searchMessages
+      summary: 搜索指定私聊、房间或剧本的消息内容
+      description: >-
+        只读搜索，不推进已读位置。搜索词置于 JSON 正文中，按字面子字符串匹配，ASCII 英文字母不区分大小写。
+        结果按 seq 从大到小排列。用上页最小的 seq 作为下一页的 beforeSeq，每个账号每分钟最多 30 次。
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MessageSearch" }
+      responses:
+        "200":
+          description: 命中的消息，未匹配时为空数组
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/ChatMessage" } }
+        "404": { $ref: "#/components/responses/Failure" }
+        "422": { $ref: "#/components/responses/Failure" }
+        "429": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/conversations/{id}/read:
+    put:
+      tags: [messages]
+      operationId: markAsRead
+      summary: 推进会话已读位置
+      description: >-
+        消息序号需属于当前账号与会话。已读位置只能前进。
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReadInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { type: boolean }
+        "400": { $ref: "#/components/responses/Failure" }
+        "404": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/conversations/{id}/messages:
+    get:
+      tags: [messages]
+      operationId: getMessages
+      summary: 分页获取私聊、房间或剧本历史
+      description: >-
+        id 分别使用角色、房间或剧本 ID。Group.messages 与 StorySession.messages 仅用于预览最近的上下文。
+        默认获取最近一页。非零 before_seq 和 after_seq 互斥，边界消息不包含在结果中。每页均按 seq 升序返回。
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/BeforeSeq"
+        - $ref: "#/components/parameters/AfterSeq"
+        - $ref: "#/components/parameters/MessageLimit"
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/ChatMessage" } }
+        default: { $ref: "#/components/responses/Failure" }
+    delete:
+      tags: [messages]
+      operationId: clearPersonaMessages
+      summary: 清空指定角色的私聊消息
+      description: >-
+        此处 id 必须是角色 ID。
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: boolean }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/personas/{id}/chat:
+    post:
+      tags: [messages]
+      operationId: chat
+      summary: 发送私聊消息并生成回复
+      description: >-
+        请求可选 Accept 为 text/event-stream。开始推流后依次接收零或多条 delta 以及 done 或 error。无增量和已结算请求重放均可直接返回 JSON。
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+        - $ref: "#/components/parameters/GenerationKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MessageInput" }
+      responses:
+        "200":
+          description: 完整结果或流式增量
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+            Idempotent-Replay: { $ref: "#/components/headers/Replay" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ChatMessage" }
+            text/event-stream:
+              schema: { type: string }
+              x-events:
+                delta: { type: string }
+                done: { $ref: "#/components/schemas/ChatMessage" }
+                error: { $ref: "#/components/schemas/Error" }
+        "409": { $ref: "#/components/responses/Failure" }
+        "429": { $ref: "#/components/responses/Failure" }
+        "502": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/rooms:
+    get:
+      tags: [messages]
+      operationId: listGroups
+      summary: 列出聊天室及近期消息
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/Group" } }
+        default: { $ref: "#/components/responses/Failure" }
+    post:
+      tags: [messages]
+      operationId: createRoom
+      summary: 创建群聊或剧本房间
+      description: >-
+        房间继承当前账号的自动发言开关。每个账号最多保留 30 个房间，达到上限返回 409 room_limit。
+        成员数量不符合要求返回 422 member_count，成员不存在或重复返回 422 bad_members。
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RoomInput" }
+      responses:
+        "200":
+          description: 新建的房间，含服务端分配的 ID 和创建时间
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Group" }
+        "400": { $ref: "#/components/responses/Failure" }
+        "409": { $ref: "#/components/responses/Failure" }
+        "422": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/rooms/live:
+    get:
+      tags: [messages]
+      operationId: getGroupsLive
+      summary: 查询全局聊天室自动发言开关
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: boolean }
+        default: { $ref: "#/components/responses/Failure" }
+    put:
+      tags: [messages]
+      operationId: setGroupsLive
+      summary: 更改聊天室自动发言开关
+      description: >-
+        成功时返回 true。当前开关值通过 GET 查询。
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LiveInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: boolean }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/rooms/{id}:
+    get:
+      tags: [messages]
+      operationId: getGroup
+      summary: 读取房间详情
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Group" }
+        default: { $ref: "#/components/responses/Failure" }
+    put:
+      tags: [messages]
+      operationId: updateRoom
+      summary: 更新房间设置与成员
+      description: >-
+        提交完整的房间配置。省略 topic 将清空话题。更新保留现有消息历史、自动发言状态及创建时间。
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RoomInput" }
+      responses:
+        "200":
+          description: 更新后的房间
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Group" }
+        "400": { $ref: "#/components/responses/Failure" }
+        "404": { $ref: "#/components/responses/Failure" }
+        "422": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+    delete:
+      tags: [messages]
+      operationId: deleteRoom
+      summary: 删除房间及其消息历史
+      description: 删除房间后保留参与该房间的角色。房间不存在时返回 404。
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+      responses:
+        "200":
+          description: 删除成功时返回 true
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: boolean }
+        "404": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/rooms/{id}/say:
+    post:
+      tags: [messages]
+      operationId: sendGroupMessage
+      summary: 在房间插话并获取角色回复
+      description: >-
+        请求可选 Accept 为 text/event-stream。开始推流后依次接收零或多条 delta 以及 done 或 error。无增量和已结算请求重放均可直接返回 JSON。
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+        - $ref: "#/components/parameters/GenerationKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MessageInput" }
+      responses:
+        "200":
+          description: 完整结果或流式增量
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+            Idempotent-Replay: { $ref: "#/components/headers/Replay" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Group" }
+            text/event-stream:
+              schema: { type: string }
+              x-events:
+                delta: { type: string }
+                done: { $ref: "#/components/schemas/Group" }
+                error: { $ref: "#/components/schemas/Error" }
+        "409": { $ref: "#/components/responses/Failure" }
+        "429": { $ref: "#/components/responses/Failure" }
+        "502": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/favorites:
+    get:
+      tags: [messages]
+      operationId: getFavorites
+      summary: 列出账号收藏的表情
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: array, items: { type: string } }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/favorites/toggle:
+    post:
+      tags: [messages]
+      operationId: toggleFavorite
+      summary: 切换表情收藏并返回完整列表
+      description: >-
+        每个账号最多收藏 100 个表情。
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FavoriteInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: array, items: { type: string } }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/stories:
+    get:
+      tags: [stories]
+      operationId: listStories
+      summary: 列出剧本
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/StorySession" } }
+        default: { $ref: "#/components/responses/Failure" }
+    post:
+      tags: [stories]
+      operationId: createStory
+      summary: 新建剧本
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StoryInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StorySession" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/stories/{id}:
+    get:
+      tags: [stories]
+      operationId: getStory
+      summary: 读取剧本与近期消息
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StorySession" }
+        default: { $ref: "#/components/responses/Failure" }
+    delete:
+      tags: [stories]
+      operationId: deleteStory
+      summary: 删除剧本与消息历史
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: boolean }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/stories/{id}/say:
+    post:
+      tags: [stories]
+      operationId: sendStoryMessage
+      summary: 发送剧情台词并继续演绎
+      description: >-
+        请求可选 Accept 为 text/event-stream。开始推流后依次接收零或多条 delta 以及 done 或 error。无增量和已结算请求重放均可直接返回 JSON。
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+        - $ref: "#/components/parameters/GenerationKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StoryLine" }
+      responses:
+        "200":
+          description: 完整结果或流式增量
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+            Idempotent-Replay: { $ref: "#/components/headers/Replay" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StorySession" }
+            text/event-stream:
+              schema: { type: string }
+              x-events:
+                delta: { type: string }
+                done: { $ref: "#/components/schemas/StorySession" }
+                error: { $ref: "#/components/schemas/Error" }
+        "409": { $ref: "#/components/responses/Failure" }
+        "429": { $ref: "#/components/responses/Failure" }
+        "502": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/posts:
+    get:
+      tags: [community]
+      operationId: getPosts
+      summary: 按标签查看当前账号的动态
+      parameters:
+        - $ref: "#/components/parameters/PostTag"
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/OCPost" } }
+        default: { $ref: "#/components/responses/Failure" }
+    post:
+      tags: [community]
+      operationId: createPost
+      summary: 以本人或角色身份发布动态
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PostInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OCPost" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/posts/{id}:
+    delete:
+      tags: [community]
+      operationId: deletePost
+      summary: 删除动态
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: boolean }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/posts/{id}/like:
+    post:
+      tags: [community]
+      operationId: likePost
+      summary: 切换点赞状态
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EmptyInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OCPost" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/posts/{id}/comments:
+    post:
+      tags: [community]
+      operationId: commentPost
+      summary: 评论动态
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CommentInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OCPost" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/roam:
+    get:
+      tags: [roam]
+      operationId: getRoamState
+      summary: 读取当前漫游状态
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RoamView" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/roam/running:
+    put:
+      tags: [roam]
+      operationId: setRoamRunning
+      summary: 更改漫游开关
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RoamRunningInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RoamView" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/roam/interval:
+    put:
+      tags: [roam]
+      operationId: setRoamInterval
+      summary: 设置服务端漫游间隔
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RoamIntervalInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RoamView" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/roam/step:
+    post:
+      tags: [roam]
+      operationId: roamStep
+      summary: 立即推进一个漫游周期
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EmptyInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RoamView" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/skills:
+    get:
+      tags: [library]
+      operationId: listSkills
+      summary: 查看内置和自建技能
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/Skill" } }
+        default: { $ref: "#/components/responses/Failure" }
+    post:
+      tags: [library]
+      operationId: createSkill
+      summary: 新建技能
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SkillInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Skill" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/skills/{id}:
+    delete:
+      tags: [library]
+      operationId: deleteSkill
+      summary: 删除自建技能并从角色卸下
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: boolean }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/presets:
+    get:
+      tags: [library]
+      operationId: listPresets
+      summary: 列出预设
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/Preset" } }
+        default: { $ref: "#/components/responses/Failure" }
+    post:
+      tags: [library]
+      operationId: createPreset
+      summary: 新建预设
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PresetInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Preset" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/presets/{id}:
+    put:
+      tags: [library]
+      operationId: updatePreset
+      summary: 编辑自建预设
+      description: >-
+        正文 id 必须与路径相同。文风和表演指令至少填写一项。
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Preset" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Preset" }
+        default: { $ref: "#/components/responses/Failure" }
+    delete:
+      tags: [library]
+      operationId: deletePreset
+      summary: 删除自建预设
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: boolean }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/github/skills:
+    get:
+      tags: [library]
+      operationId: searchGitHubSkills
+      summary: 搜索技能仓库或指定 owner/repo
+      parameters:
+        - $ref: "#/components/parameters/GitHubQuery"
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/GitHubSkill" } }
+        "429": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/github/import:
+    post:
+      tags: [library]
+      operationId: importGitHubSkill
+      summary: 由服务端导入仓库的技能文件
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/GitHubImportInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Skill" }
+        "429": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/settings:
+    get:
+      tags: [settings]
+      operationId: getSettings
+      summary: 读取偏好设置和模型状态
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AppSettings" }
+        default: { $ref: "#/components/responses/Failure" }
+    put:
+      tags: [settings]
+      operationId: saveSettings
+      summary: 使用版本号更新完整设置
+      description: >-
+        revision 须为上次读取值。成功后递增并返回新设置。版本冲突返回 409 stale_settings，需重新读取后修改。模型名和连接状态由服务端注入。
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AppSettings" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AppSettings" }
+        "409": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/defaults:
+    get:
+      tags: [settings]
+      operationId: getDefaults
+      summary: 获取保留当前版本号的默认设置
+      description: >-
+        仅返回默认值。调用 PUT /v1/settings 可将其应用到当前账号。
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AppSettings" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/stats:
+    get:
+      tags: [settings]
+      operationId: getStats
+      summary: 读取当前账号的角色、漫游和内容统计
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+            X-Seq: { $ref: "#/components/headers/WorldSequence" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AppStats" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/announcements:
+    get:
+      tags: [operations]
+      operationId: listAnnouncements
+      summary: 列出最近 30 条未撤回公告
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/Announcement" } }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/admin/overview:
+    get:
+      tags: [operations]
+      operationId: adminOverview
+      summary: 查看账号及登录活动汇总
+      x-role: admin
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminOverview" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/admin/users:
+    get:
+      tags: [operations]
+      operationId: adminUsers
+      summary: 按邮箱、昵称片段或完整 ID 查找用户
+      description: >-
+        每页最多 50 条记录，不包括已注销用户。
+      x-role: admin
+      parameters:
+        - $ref: "#/components/parameters/UserQuery"
+        - $ref: "#/components/parameters/UserOffset"
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/AdminUser" } }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/admin/users/{id}:
+    patch:
+      tags: [operations]
+      operationId: setUserStatus
+      summary: 停用或恢复普通用户
+      description: >-
+        不得修改自己的账号或其他管理员。停用账号会撤销该账号的全部登录会话。
+      x-role: admin
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UserStatusInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { type: boolean }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/admin/audit:
+    get:
+      tags: [operations]
+      operationId: adminAudit
+      summary: 读取最近 100 条审计事件
+      x-role: admin
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/AuditEntry" } }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/admin/announcements:
+    post:
+      tags: [operations]
+      operationId: publishAnnouncement
+      summary: 发布公告
+      x-role: admin
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AnnouncementInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { type: boolean }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/admin/announcements/{id}:
+    delete:
+      tags: [operations]
+      operationId: withdrawAnnouncement
+      summary: 撤回公告
+      x-role: admin
+      parameters:
+        - $ref: "#/components/parameters/AnnouncementId"
+        - $ref: "#/components/parameters/Client"
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { type: boolean }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/feed:
+    get:
+      tags: [feed]
+      operationId: publicFeed
+      summary: 浏览社区广场
+      description: >-
+        仅登录用户可见。按 ID 倒序返回最多 15 条公开动态。服务器关闭社区功能时返回 403 feed_closed。
+      parameters:
+        - $ref: "#/components/parameters/FeedCursor"
+        - $ref: "#/components/parameters/FeedTag"
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FeedPage" }
+        "403": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+    post:
+      tags: [feed]
+      operationId: publishPost
+      summary: 向社区广场公开发布动态
+      description: >-
+        发布当前账号的昵称、正文和标签。每分钟最多 5 次。
+      parameters:
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PublishInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PublicPost" }
+        "403": { $ref: "#/components/responses/Failure" }
+        "429": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/feed/{id}:
+    delete:
+      tags: [feed]
+      operationId: deletePublicPost
+      summary: 删除自己发布的公开动态
+      description: >-
+        删除后同时移除相关评论、点赞和举报。关闭社区功能后仍可删除。
+      parameters:
+        - $ref: "#/components/parameters/FeedId"
+        - $ref: "#/components/parameters/Client"
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { type: boolean }
+        "403": { $ref: "#/components/responses/Failure" }
+        "404": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/feed/{id}/like:
+    put:
+      tags: [feed]
+      operationId: setPublicLike
+      summary: 设置本人对公开动态的点赞状态
+      description: >-
+        重复提交相同布尔值不会再次翻转状态。
+      parameters:
+        - $ref: "#/components/parameters/FeedId"
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LikeInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PublicPost" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/feed/{id}/comments:
+    post:
+      tags: [feed]
+      operationId: replyToPost
+      summary: 评论公开动态并返回更新后的动态
+      description: >-
+        每条动态最多 50 条评论，满额时返回 409 comments_limit。
+      parameters:
+        - $ref: "#/components/parameters/FeedId"
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PublicReply" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PublicPost" }
+        "409": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/feed/{id}/comments/{comment}:
+    delete:
+      tags: [feed]
+      operationId: deletePublicReply
+      summary: 删除指定公开评论
+      description: >-
+        评论作者或动态作者均可删除评论。关闭社区功能后仍可删除。
+      parameters:
+        - $ref: "#/components/parameters/FeedId"
+        - $ref: "#/components/parameters/Client"
+        - $ref: "#/components/parameters/FeedCommentId"
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { type: boolean }
+        "404": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/feed/{id}/report:
+    post:
+      tags: [feed]
+      operationId: reportPost
+      summary: 举报他人发布的公开动态
+      description: >-
+        同一用户对同一动态只能保留一份待处理举报。每分钟最多 5 次。
+      parameters:
+        - $ref: "#/components/parameters/FeedId"
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReportInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { type: boolean }
+        "400": { $ref: "#/components/responses/Failure" }
+        "429": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/admin/reports:
+    get:
+      tags: [operations]
+      operationId: listReports
+      summary: 列出最早的 50 条待处理举报
+      x-role: admin
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/FeedReport" } }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/admin/reports/{id}/resolve:
+    post:
+      tags: [operations]
+      operationId: resolveReport
+      summary: 处理举报并写入审计记录
+      description: >-
+        dismiss 驳回本条举报。remove 删除被举报的动态及其关联数据。
+      x-role: admin
+      parameters:
+        - $ref: "#/components/parameters/FeedId"
+        - $ref: "#/components/parameters/Client"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ResolveInput" }
+      responses:
+        "200":
+          description: 请求成功
+          headers:
+            X-Server-Time: { $ref: "#/components/headers/ServerTime" }
+          content:
+            application/json:
+              schema: { type: boolean }
+        "404": { $ref: "#/components/responses/Failure" }
+        default: { $ref: "#/components/responses/Failure" }
+  /v1/billing/summary:
+    $ref: "../internal/commerce/openapi.yaml#/paths/~1v1~1billing~1summary"
+  /v1/billing/usage:
+    $ref: "../internal/commerce/openapi.yaml#/paths/~1v1~1billing~1usage"
+  /v1/billing/orders:
+    $ref: "../internal/commerce/openapi.yaml#/paths/~1v1~1billing~1orders"
+  /v1/billing/orders/{id}:
+    $ref: "../internal/commerce/openapi.yaml#/paths/~1v1~1billing~1orders~1{id}"
+  /v1/billing/webhook:
+    $ref: "../internal/commerce/openapi.yaml#/paths/~1v1~1billing~1webhook"
+  /v1/admin/billing/overview:
+    $ref: "../internal/commerce/openapi.yaml#/paths/~1v1~1admin~1billing~1overview"
+  /v1/admin/billing/grants:
+    $ref: "../internal/commerce/openapi.yaml#/paths/~1v1~1admin~1billing~1grants"
+  /v1/admin/billing/grants/{id}/revoke:
+    $ref: "../internal/commerce/openapi.yaml#/paths/~1v1~1admin~1billing~1grants~1{id}~1revoke"
+  /v1/admin/billing/orders:
+    $ref: "../internal/commerce/openapi.yaml#/paths/~1v1~1admin~1billing~1orders"
+  /v1/admin/billing/reviews/{id}/resolve:
+    $ref: "../internal/commerce/openapi.yaml#/paths/~1v1~1admin~1billing~1reviews~1{id}~1resolve"
+components:
+  securitySchemes:
+    Session:
+      type: apiKey
+      in: cookie
+      name: __Host-oly_session
+      description: HTTPS 站点的 Secure、HttpOnly 会话 Cookie。会话有效期 30 天。
+    LocalSession:
+      type: apiKey
+      in: cookie
+      name: oly_session
+      description: 回环开发环境使用的 HttpOnly 会话 Cookie。
+    BillingWebhook:
+      $ref: "../internal/commerce/openapi.yaml#/components/securitySchemes/BillingWebhook"
+  headers:
+    ServerTime:
+      description: 服务器 UTC 时间
+      schema: { type: string, format: date-time }
+    WorldSequence:
+      description: 当前账号的世界版本。流式响应开始后，此头部仍为请求开始时的版本。
+      schema: { type: integer, format: int64, minimum: 0 }
+    Replay:
+      description: 原请求已成功，本次返回保存的回执
+      schema: { type: string, const: "true" }
+    Cookie:
+      description: 创建、轮换或清除 HttpOnly 登录会话
+      schema: { type: string }
+    Attachment:
+      description: 客户端可将响应保存为 JSON 文件
+      schema: { type: string, example: 'attachment; filename="oly-export.json"' }
+  parameters:
+    Client:
+      name: X-OLY-Client
+      in: header
+      required: true
+      schema: { type: string, const: web }
+    GenerationKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: 每次生成使用非零 UUID。重试沿用原始键、路径及完整请求字节。
+      schema: { type: string, format: uuid }
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, minLength: 1 }
+    Entry:
+      name: entry
+      in: path
+      required: true
+      description: 记忆 ID
+      schema: { type: string, minLength: 1 }
+    AnnouncementId:
+      name: id
+      in: path
+      required: true
+      schema: { type: integer, minimum: 1 }
+    MemoryQuery:
+      name: q
+      in: query
+      schema: { type: string, maxLength: 1000 }
+    MemoryLimit:
+      name: topk
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 50, default: 3 }
+    BeforeSeq:
+      name: before_seq
+      in: query
+      description: 获取指定消息之前的一页，0 表示最新一页
+      schema: { type: integer, format: int64, minimum: 0 }
+    AfterSeq:
+      name: after_seq
+      in: query
+      description: 获取指定消息之后的一页，0 表示未设置
+      schema: { type: integer, format: int64, minimum: 0 }
+    MessageLimit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 200, default: 100 }
+    PostTag:
+      name: tag
+      in: query
+      schema: { type: string }
+    FeedId:
+      name: id
+      in: path
+      required: true
+      description: 公开动态或举报的十进制 ID
+      schema: { type: string, pattern: '^[1-9][0-9]*$' }
+    FeedCommentId:
+      name: comment
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[1-9][0-9]*$' }
+    FeedCursor:
+      name: cursor
+      in: query
+      description: 上一页的 nextCursor，首页省略
+      schema: { type: string, pattern: '^[1-9][0-9]*$' }
+    FeedTag:
+      name: tag
+      in: query
+      schema: { type: string, maxLength: 24 }
+    GitHubQuery:
+      name: q
+      in: query
+      schema: { type: string, maxLength: 160 }
+    UserQuery:
+      name: q
+      in: query
+      schema: { type: string, maxLength: 254 }
+    UserOffset:
+      name: offset
+      in: query
+      schema: { type: integer, minimum: 0, maximum: 10000000, default: 0 }
+  responses:
+    Failure:
+      description: |
+        400 参数错误、401 需要登录、403 操作受限、404 记录不存在、408 请求超时、
+        409 重试冲突或版本过期、413 正文过大、415 格式错误、422 业务校验失败、
+        429 达到频率或额度上限、5xx 服务暂不可用。客户端根据 code 决策。
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+  schemas:
+    BillingAdminOrder:
+      $ref: "../internal/commerce/openapi.yaml#/components/schemas/BillingAdminOrder"
+    BillingReview:
+      $ref: "../internal/commerce/openapi.yaml#/components/schemas/BillingReview"
+    BillingReviewInput:
+      $ref: "../internal/commerce/openapi.yaml#/components/schemas/BillingReviewInput"
+    BillingRevokeInput:
+      $ref: "../internal/commerce/openapi.yaml#/components/schemas/BillingRevokeInput"
+    BillingOverview:
+      $ref: "../internal/commerce/openapi.yaml#/components/schemas/BillingOverview"
+    BillingGrant:
+      $ref: "../internal/commerce/openapi.yaml#/components/schemas/BillingGrant"
+    BillingPlan:
+      $ref: "../internal/commerce/openapi.yaml#/components/schemas/BillingPlan"
+    BillingSummary:
+      $ref: "../internal/commerce/openapi.yaml#/components/schemas/BillingSummary"
+    BillingUsage:
+      $ref: "../internal/commerce/openapi.yaml#/components/schemas/BillingUsage"
+    BillingOrder:
+      $ref: "../internal/commerce/openapi.yaml#/components/schemas/BillingOrder"
+    Health:
+      type: object
+      additionalProperties: false
+      required: [ok]
+      properties:
+        ok: { type: boolean }
+    Error:
+      type: object
+      additionalProperties: false
+      x-go-type: failure
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
+    EmptyInput:
+      type: object
+      additionalProperties: false
+    SyncEvent:
+      type: object
+      additionalProperties: false
+      x-go-type: change
+      required: [scope, seq]
+      properties:
+        scope: { type: string, description: "变更范围，如 all、read、chat、rooms、roam、sessions、settings、account、recovery、feed 或 announcements" }
+        seq: { type: integer, format: int64, minimum: 0, description: 不涉及账户世界状态的事件可为 0 }
+    AuthOptions:
+      type: object
+      additionalProperties: false
+      required: [registration]
+      properties:
+        registration: { type: boolean }
+    RegisterInput:
+      type: object
+      additionalProperties: false
+      required: [name, email, password]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 40 }
+        email: { type: string, format: email, maxLength: 254 }
+        password: { type: string, minLength: 10, maxLength: 72, writeOnly: true, description: 至少 10 个字符且 UTF-8 编码后不超过 72 字节 }
+    LoginInput:
+      type: object
+      additionalProperties: false
+      required: [email, password]
+      properties:
+        name: { type: string, description: 登录时忽略此字段 }
+        email: { type: string, format: email, maxLength: 254 }
+        password: { type: string, minLength: 1, maxLength: 72, writeOnly: true, description: UTF-8 编码后不超过 72 字节 }
+    ProfileInput:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 40 }
+    PasswordInput:
+      type: object
+      additionalProperties: false
+      required: [password, next]
+      properties:
+        password: { type: string, minLength: 1, maxLength: 72, writeOnly: true, description: UTF-8 编码后不超过 72 字节 }
+        next: { type: string, minLength: 10, maxLength: 72, writeOnly: true, description: 至少 10 个字符且 UTF-8 编码后不超过 72 字节 }
+    RecoveryInfo:
+      type: object
+      additionalProperties: false
+      x-go-type: recoveryInfo
+      required: [active, createdAt]
+      properties:
+        active: { type: boolean, description: 是否存在有效恢复码 }
+        createdAt: { type: integer, format: int64, minimum: 0, description: 签发时间，Unix 秒。未启用时为 0 }
+      if: { properties: { active: { const: false } } }
+      then: { properties: { createdAt: { const: 0 } } }
+      else: { properties: { createdAt: { minimum: 1 } } }
+    RecoveryCode:
+      type: object
+      additionalProperties: false
+      x-go-type: recoveryCode
+      description: >-
+        仅签发时返回原文。重新签发、撤销、修改或重设密码、授予或撤销管理员权限、
+        停用或注销账号、从备份恢复后，原码均失效。
+      required: [code, createdAt]
+      properties:
+        code:
+          type: string
+          readOnly: true
+          pattern: '^(?:[A-Z2-7]{4}-){7}[A-Z2-7]{4}$'
+          description: 八组四位字符，用短横线分隔。请勿写入日志、分析事件或持久化客户端缓存。
+        createdAt: { type: integer, format: int64, minimum: 1, description: 签发时间，Unix 秒 }
+    RecoveryInput:
+      type: object
+      additionalProperties: false
+      required: [password]
+      properties:
+        password: { type: string, minLength: 1, maxLength: 72, writeOnly: true, description: 当前账号密码，UTF-8 编码后不超过 72 字节 }
+    ResetInput:
+      type: object
+      additionalProperties: false
+      required: [email, code, next]
+      properties:
+        email: { type: string, format: email, maxLength: 254, description: 账号的登录邮箱 }
+        code: { type: string, writeOnly: true, minLength: 32, maxLength: 96, description: 预先保存的恢复码。忽略大小写、短横线及空格，移除分隔符后共 32 位 }
+        next: { type: string, minLength: 10, maxLength: 72, writeOnly: true, description: 新密码至少 10 个字符，不能全为空白，UTF-8 编码后不超过 72 字节 }
+    DeleteAccountInput:
+      type: object
+      additionalProperties: false
+      required: [password]
+      properties:
+        password: { type: string, minLength: 1, maxLength: 72, writeOnly: true, description: UTF-8 编码后不超过 72 字节 }
+    Account:
+      type: object
+      additionalProperties: false
+      x-go-type: account
+      required: [id, name, email, admin]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, minLength: 1, maxLength: 40 }
+        email: { type: string, format: email, maxLength: 254 }
+        admin: { type: boolean }
+    Device:
+      type: object
+      additionalProperties: false
+      x-go-type: device
+      required: [id, agent, createdAt, lastSeen, current]
+      properties:
+        id: { type: string, format: uuid }
+        agent: { type: string }
+        createdAt: { type: integer, format: int64, minimum: 0, description: Unix 秒 }
+        lastSeen: { type: integer, format: int64, minimum: 0, description: Unix 秒 }
+        current: { type: boolean }
+    AdminUser:
+      type: object
+      additionalProperties: false
+      x-go-type: adminUser
+      required: [id, name, email, admin, status, createdAt, lastSeen]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, minLength: 1, maxLength: 40 }
+        email: { type: string, format: email, maxLength: 254 }
+        admin: { type: boolean }
+        status: { type: string, enum: ["active", "suspended"] }
+        createdAt: { type: integer, format: int64, minimum: 0, description: Unix 秒 }
+        lastSeen: { type: integer, format: int64, minimum: 0, description: Unix 秒 }
+    AdminOverview:
+      type: object
+      additionalProperties: false
+      x-go-type: activity
+      required: [accounts, active, suspended, sessions]
+      properties:
+        accounts: { type: integer, minimum: 0 }
+        active: { type: integer, minimum: 0, description: 过去 24 小时内活跃并已启用的账号数 }
+        suspended: { type: integer, minimum: 0 }
+        sessions: { type: integer, minimum: 0 }
+    UserStatusInput:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: { type: string, enum: ["active", "suspended"] }
+    AuditEntry:
+      type: object
+      additionalProperties: false
+      x-go-type: auditEntry
+      required: [id, actor, action, target, createdAt]
+      properties:
+        id: { type: integer }
+        actor: { type: string }
+        action: { type: string }
+        target: { type: string }
+        createdAt: { type: integer, format: int64, minimum: 0, description: Unix 秒 }
+    AnnouncementInput:
+      type: object
+      additionalProperties: false
+      required: [title, content]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 80 }
+        content: { type: string, minLength: 1, maxLength: 2000 }
+    Announcement:
+      type: object
+      additionalProperties: false
+      x-go-type: notice
+      required: [id, title, content, createdAt]
+      properties:
+        id: { type: integer }
+        title: { type: string }
+        content: { type: string }
+        createdAt: { type: integer, format: int64, minimum: 0, description: Unix 秒 }
+    Persona:
+      type: object
+      additionalProperties: false
+      x-go-type: Persona
+      required: [id, name, avatar, description, personality, coreAnchor, tags, createdAt, updatedAt, affection, mood, evoVersion, presetId, skillIds]
+      properties:
+        id: { type: string }
+        name: { type: string, minLength: 1, maxLength: 60 }
+        avatar: { type: string, maxLength: 16 }
+        description: { type: string, maxLength: 6000 }
+        personality: { type: string, maxLength: 6000 }
+        coreAnchor: { type: string, maxLength: 6000 }
+        tags: { type: [array, "null"], items: { type: string, minLength: 1, maxLength: 24 }, maxItems: 12 }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        affection: { type: number }
+        mood: { type: string, maxLength: 30 }
+        evoVersion: { type: integer, minimum: 0 }
+        presetId: { type: string }
+        skillIds: { type: [array, "null"], items: { type: string }, maxItems: 12, uniqueItems: true }
+    PersonaInput:
+      type: object
+      additionalProperties: false
+      x-go-type: Persona
+      description: 创建时只要求名称。可以附带完整草稿，服务端会重置 ID、时间和演化版本。
+      required: [name]
+      properties:
+        id: { type: string }
+        name: { type: string, minLength: 1, maxLength: 60 }
+        avatar: { type: string, maxLength: 16 }
+        description: { type: string, maxLength: 6000 }
+        personality: { type: string, maxLength: 6000 }
+        coreAnchor: { type: string, maxLength: 6000 }
+        tags: { type: [array, "null"], items: { type: string, minLength: 1, maxLength: 24 }, maxItems: 12 }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        affection: { type: number }
+        mood: { type: string, maxLength: 30 }
+        evoVersion: { type: integer, minimum: 0 }
+        presetId: { type: string }
+        skillIds: { type: [array, "null"], items: { type: string }, maxItems: 12, uniqueItems: true }
+    RawPersona:
+      type: object
+      additionalProperties: false
+      x-go-type: rawPersona
+      required: [rawText]
+      properties:
+        rawText: { type: string, minLength: 1, maxLength: 24000 }
+    MemorySnapshot:
+      type: object
+      additionalProperties: false
+      x-go-type: MemorySnapshot
+      required: [id, personaId, version, reason, state, createdAt]
+      properties:
+        id: { type: string }
+        personaId: { type: string }
+        version: { type: integer, minimum: 0 }
+        reason: { type: string }
+        state: { $ref: "#/components/schemas/Persona" }
+        createdAt: { type: string, format: date-time }
+    RollbackInput:
+      type: object
+      additionalProperties: false
+      x-go-type: rollbackInput
+      required: [snapshotId]
+      properties:
+        snapshotId: { type: string }
+    MemoryEntry:
+      type: object
+      additionalProperties: false
+      x-go-type: MemoryEntry
+      required: [id, personaId, content, tags, important, createdAt]
+      properties:
+        id: { type: string }
+        personaId: { type: string }
+        content: { type: string }
+        tags: { type: [array, "null"], items: { type: string } }
+        important: { type: number }
+        createdAt: { type: string, format: date-time }
+    MemoryInput:
+      type: object
+      additionalProperties: false
+      x-go-type: newMemory
+      required: [content]
+      properties:
+        content: { type: string, minLength: 1, maxLength: 4000 }
+        important: { type: number, minimum: 0, maximum: 1 }
+        tags: { type: [array, "null"], items: { type: string, minLength: 1, maxLength: 24 }, maxItems: 12 }
+    PresetSelection:
+      type: object
+      additionalProperties: false
+      x-go-type: equipPreset
+      required: [presetId]
+      properties:
+        presetId: { type: string, description: 空字符串用于卸下预设 }
+    SkillSelection:
+      type: object
+      additionalProperties: false
+      x-go-type: equipSkill
+      required: [skillId]
+      properties:
+        skillId: { type: string, minLength: 1 }
+    ChatMessage:
+      type: object
+      additionalProperties: false
+      x-go-type: ChatMessage
+      required: [id, sessionId, role, content, createdAt]
+      properties:
+        seq: { type: integer, format: int64, minimum: 0 }
+        id: { type: string }
+        sessionId: { type: string }
+        role: { type: string, enum: ["user", "assistant", "system"] }
+        personaId: { type: string }
+        personaName: { type: string }
+        content: { type: string }
+        strategy: { type: string }
+        kind: { type: string, enum: ["text", "sticker", "voice", "system"] }
+        meta: { type: string }
+        mock: { type: boolean }
+        createdAt: { type: string, format: date-time }
+    Conversation:
+      type: object
+      additionalProperties: false
+      x-go-type: conversationPreview
+      required: [personaId, unread]
+      properties:
+        personaId: { type: string }
+        lastMessage: { $ref: "#/components/schemas/ChatMessage" }
+        unread: { type: integer, minimum: 0, description: 已读位置之后的助手消息数 }
+    ReadInput:
+      type: object
+      additionalProperties: false
+      x-go-type: readInput
+      required: [seq]
+      properties:
+        seq: { type: integer, format: int64, minimum: 1 }
+    MessageSearch:
+      type: object
+      additionalProperties: false
+      x-go-type: messageSearch
+      required: [query]
+      properties:
+        query: { type: string, minLength: 1, maxLength: 80, description: 去除首尾空白后为 1 至 80 个字符 }
+        beforeSeq: { type: integer, format: int64, minimum: 0, description: 仅搜索小于该序号的消息，省略或为 0 时从最新消息开始 }
+        limit: { type: integer, minimum: 1, maximum: 50, description: 每页条数，默认 20 }
+    MessageInput:
+      type: object
+      additionalProperties: false
+      x-go-type: messageInput
+      description: 省略 kind 时按 text 处理，sticker 的消息内容最多 32 个字符。
+      required: [message]
+      properties:
+        message: { type: string, minLength: 1, maxLength: 4000 }
+        kind: { type: string, enum: ["text", "sticker"] }
+        meta: { type: string, maxLength: 64 }
+      if: { required: [kind], properties: { kind: { const: sticker } } }
+      then: { properties: { message: { maxLength: 32 } } }
+    FavoriteInput:
+      type: object
+      additionalProperties: false
+      x-go-type: favoriteInput
+      required: [emoji]
+      properties:
+        emoji: { type: string, minLength: 1, maxLength: 32 }
+    LiveInput:
+      type: object
+      additionalProperties: false
+      x-go-type: liveInput
+      required: [live]
+      properties:
+        live: { type: boolean }
+    RoomInput:
+      type: object
+      additionalProperties: false
+      x-go-type: roomInput
+      required: [name, icon, kind, sceneId, memberIds]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 60, description: 去除首尾空白后须有内容 }
+        icon: { type: string, minLength: 1, maxLength: 16, description: 不能全为空白字符 }
+        kind: { type: string, enum: ["group", "script"] }
+        sceneId: { type: string, minLength: 1, description: 使用 GET /v1/roam 返回的 scenes 中的场景 ID }
+        topic: { type: string, maxLength: 1000, default: "", description: 省略或传入空字符串时清空话题 }
+        memberIds:
+          type: array
+          description: 当前账号下的角色 ID，按希望展示的顺序提交
+          items: { type: string, minLength: 1 }
+          minItems: 1
+          maxItems: 6
+          uniqueItems: true
+    Group:
+      type: object
+      additionalProperties: false
+      x-go-type: Group
+      required: [id, name, icon, kind, sceneId, topic, memberIds, messages, live, createdAt]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        icon: { type: string }
+        kind: { type: string, enum: ["group", "script"] }
+        sceneId: { type: string }
+        topic: { type: string }
+        memberIds: { type: [array, "null"], items: { type: string } }
+        messages:
+          type: [array, "null"]
+          description: 仅供预览的最近上下文。使用房间 ID 通过 GET /v1/conversations/{id}/messages 分页获取完整历史。
+          items: { $ref: "#/components/schemas/ChatMessage" }
+        live: { type: boolean }
+        createdAt: { type: string, format: date-time }
+    StorySession:
+      type: object
+      additionalProperties: false
+      x-go-type: StorySession
+      required: [id, title, description, personaIds, userRole, messages, createdAt]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        description: { type: string }
+        personaIds: { type: [array, "null"], items: { type: string } }
+        userRole: { type: string }
+        messages:
+          type: [array, "null"]
+          description: 仅供预览的最近上下文。使用剧本 ID 通过 GET /v1/conversations/{id}/messages 分页获取完整历史。
+          items: { $ref: "#/components/schemas/ChatMessage" }
+        createdAt: { type: string, format: date-time }
+    StoryInput:
+      type: object
+      additionalProperties: false
+      x-go-type: newStory
+      required: [title, personaIds]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 100 }
+        description: { type: string, maxLength: 6000 }
+        personaIds: { type: array, items: { type: string }, minItems: 1, maxItems: 6, uniqueItems: true }
+        userRole: { type: string, description: 非空时必须是参与角色之一且至少有两名角色 }
+    StoryLine:
+      type: object
+      additionalProperties: false
+      x-go-type: storyLine
+      required: [personaId, message]
+      properties:
+        personaId: { type: string, description: 须与剧本的 userRole 一致，旁观模式使用空字符串 }
+        message: { type: string, minLength: 1, maxLength: 4000 }
+    PostInput:
+      type: object
+      additionalProperties: false
+      x-go-type: createPost
+      required: [content]
+      properties:
+        personaId: { type: string, description: 省略或为空时使用当前账号昵称 }
+        content: { type: string, minLength: 1, maxLength: 4000 }
+        tags: { type: [array, "null"], items: { type: string, minLength: 1, maxLength: 24 }, maxItems: 12 }
+    CommentInput:
+      type: object
+      additionalProperties: false
+      x-go-type: comment
+      required: [content]
+      properties:
+        personaId: { type: string }
+        content: { type: string, minLength: 1, maxLength: 1000 }
+    OCComment:
+      type: object
+      additionalProperties: false
+      x-go-type: OCComment
+      required: [id, authorId, author, avatar, content, createdAt, isAI]
+      properties:
+        id: { type: string }
+        authorId: { type: string }
+        author: { type: string }
+        avatar: { type: string }
+        content: { type: string }
+        createdAt: { type: string, format: date-time }
+        isAI: { type: boolean }
+    OCPost:
+      type: object
+      additionalProperties: false
+      x-go-type: OCPost
+      required: [id, authorId, author, avatar, content, createdAt, isAI, tags, likes, liked, comments]
+      properties:
+        id: { type: string }
+        authorId: { type: string }
+        author: { type: string }
+        avatar: { type: string }
+        content: { type: string }
+        createdAt: { type: string, format: date-time }
+        isAI: { type: boolean }
+        tags: { type: [array, "null"], items: { type: string } }
+        likes: { type: integer, minimum: 0 }
+        liked: { type: boolean }
+        comments: { type: [array, "null"], items: { $ref: "#/components/schemas/OCComment" } }
+    PublicComment:
+      type: object
+      additionalProperties: false
+      x-go-type: publicComment
+      required: [id, author, content, createdAt, mine]
+      properties:
+        id: { type: string, pattern: '^[1-9][0-9]*$' }
+        author: { type: string }
+        content: { type: string }
+        createdAt: { type: integer, format: int64, minimum: 0, description: Unix 秒 }
+        mine: { type: boolean }
+    PublicPost:
+      type: object
+      additionalProperties: false
+      x-go-type: publicPost
+      required: [id, author, content, createdAt, mine, tags, likes, liked, reported, comments]
+      properties:
+        id: { type: string, pattern: '^[1-9][0-9]*$' }
+        author: { type: string }
+        content: { type: string }
+        createdAt: { type: integer, format: int64, minimum: 0, description: Unix 秒 }
+        mine: { type: boolean }
+        tags: { type: array, items: { type: string } }
+        likes: { type: integer, minimum: 0 }
+        liked: { type: boolean }
+        reported: { type: boolean }
+        comments: { type: array, items: { $ref: "#/components/schemas/PublicComment" }, maxItems: 50 }
+    FeedPage:
+      type: object
+      additionalProperties: false
+      x-go-type: feedPage
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/PublicPost" }, maxItems: 15 }
+        nextCursor: { type: string, pattern: '^[1-9][0-9]*$' }
+    FeedReport:
+      type: object
+      additionalProperties: false
+      x-go-type: report
+      required: [id, postId, reason, content, author, createdAt]
+      properties:
+        id: { type: string, pattern: '^[1-9][0-9]*$' }
+        postId: { type: string, pattern: '^[1-9][0-9]*$' }
+        reason: { type: string }
+        content: { type: string }
+        author: { type: string }
+        createdAt: { type: integer, format: int64, minimum: 0, description: Unix 秒 }
+    PublishInput:
+      type: object
+      additionalProperties: false
+      x-go-type: publishInput
+      required: [content]
+      properties:
+        content: { type: string, minLength: 1, maxLength: 4000 }
+        tags: { type: [array, "null"], items: { type: string, minLength: 1, maxLength: 24 }, maxItems: 12 }
+    LikeInput:
+      type: object
+      additionalProperties: false
+      x-go-type: likeInput
+      required: [liked]
+      properties:
+        liked: { type: boolean }
+    PublicReply:
+      type: object
+      additionalProperties: false
+      x-go-type: publicReply
+      required: [content]
+      properties:
+        content: { type: string, minLength: 1, maxLength: 1000 }
+    ReportInput:
+      type: object
+      additionalProperties: false
+      x-go-type: reportInput
+      required: [reason]
+      properties:
+        reason: { type: string, minLength: 1, maxLength: 500 }
+    ResolveInput:
+      type: object
+      additionalProperties: false
+      x-go-type: resolveInput
+      required: [action]
+      properties:
+        action: { type: string, enum: ["dismiss", "remove"] }
+    RoamRunningInput:
+      type: object
+      additionalProperties: false
+      x-go-type: autoRoam
+      required: [running]
+      properties:
+        running: { type: boolean }
+    RoamIntervalInput:
+      type: object
+      additionalProperties: false
+      x-go-type: roamTiming
+      required: [seconds]
+      properties:
+        seconds: { type: integer, minimum: 3, maximum: 120 }
+    RoamScene:
+      type: object
+      additionalProperties: false
+      x-go-type: RoamScene
+      required: [id, name, icon, description, ambience]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        icon: { type: string }
+        description: { type: string }
+        ambience: { type: string }
+    RoamEvent:
+      type: object
+      additionalProperties: false
+      x-go-type: RoamEvent
+      required: [id, personaId, personaName, avatar, sceneId, sceneName, kind, content, createdAt]
+      properties:
+        id: { type: string }
+        personaId: { type: string }
+        personaName: { type: string }
+        avatar: { type: string }
+        sceneId: { type: string }
+        sceneName: { type: string }
+        kind: { type: string, enum: ["move", "action", "rest", "wake", "post"] }
+        content: { type: string }
+        createdAt: { type: string, format: date-time }
+    RoamPersona:
+      type: object
+      additionalProperties: false
+      x-go-type: RoamPersona
+      required: [personaId, name, avatar, mood, affection, sceneId, sceneName, status, activity, energy]
+      properties:
+        personaId: { type: string }
+        name: { type: string }
+        avatar: { type: string }
+        mood: { type: string }
+        affection: { type: number }
+        sceneId: { type: string }
+        sceneName: { type: string }
+        status: { type: string, enum: ["roaming", "resting"] }
+        activity: { type: string }
+        energy: { type: number }
+    RoamView:
+      type: object
+      additionalProperties: false
+      x-go-type: RoamView
+      required: [running, interval, tick, scenes, personas, events]
+      properties:
+        running: { type: boolean }
+        interval: { type: integer }
+        tick: { type: integer, minimum: 0 }
+        scenes: { type: [array, "null"], items: { $ref: "#/components/schemas/RoamScene" } }
+        personas: { type: [array, "null"], items: { $ref: "#/components/schemas/RoamPersona" } }
+        events: { type: [array, "null"], items: { $ref: "#/components/schemas/RoamEvent" } }
+    RoamState:
+      type: object
+      additionalProperties: false
+      x-go-type: RoamState
+      required: [personaId, sceneId, energy, status, activity, restTicks, updatedAt]
+      properties:
+        personaId: { type: string }
+        sceneId: { type: string }
+        energy: { type: number }
+        status: { type: string, enum: ["roaming", "resting"] }
+        activity: { type: string }
+        restTicks: { type: integer }
+        updatedAt: { type: string, format: date-time }
+    Skill:
+      type: object
+      additionalProperties: false
+      x-go-type: Skill
+      required: [id, name, icon, category, description, prompt, builtin, createdAt]
+      properties:
+        id: { type: string }
+        name: { type: string, minLength: 1, maxLength: 60 }
+        icon: { type: string, maxLength: 16 }
+        category: { type: string, maxLength: 60 }
+        description: { type: string, maxLength: 6000 }
+        prompt: { type: string, minLength: 1, maxLength: 6000 }
+        source: { type: string }
+        builtin: { type: boolean }
+        createdAt: { type: string, format: date-time }
+    SkillInput:
+      type: object
+      additionalProperties: false
+      x-go-type: Skill
+      description: 自建技能的来源、ID、内置状态及创建时间由服务端写入。
+      required: [name, prompt]
+      properties:
+        id: { type: string }
+        name: { type: string, minLength: 1, maxLength: 60 }
+        icon: { type: string, maxLength: 16 }
+        category: { type: string, maxLength: 60 }
+        description: { type: string, maxLength: 6000 }
+        prompt: { type: string, minLength: 1, maxLength: 6000 }
+        source: { type: string }
+        builtin: { type: boolean }
+        createdAt: { type: string, format: date-time }
+    Preset:
+      type: object
+      additionalProperties: false
+      x-go-type: Preset
+      required: [id, name, icon, description, scenario, style, systemSnippet, tags, builtin, createdAt]
+      properties:
+        id: { type: string }
+        name: { type: string, minLength: 1, maxLength: 60 }
+        icon: { type: string, maxLength: 16 }
+        description: { type: string, maxLength: 6000 }
+        scenario: { type: string, maxLength: 6000 }
+        style: { type: string, maxLength: 6000 }
+        systemSnippet: { type: string, maxLength: 6000 }
+        tags: { type: [array, "null"], items: { type: string, minLength: 1, maxLength: 24 }, maxItems: 12 }
+        builtin: { type: boolean }
+        createdAt: { type: string, format: date-time }
+    PresetInput:
+      type: object
+      additionalProperties: false
+      x-go-type: Preset
+      description: 需提供非空 style 或 systemSnippet。
+      required: [name]
+      properties:
+        id: { type: string }
+        name: { type: string, minLength: 1, maxLength: 60 }
+        icon: { type: string, maxLength: 16 }
+        description: { type: string, maxLength: 6000 }
+        scenario: { type: string, maxLength: 6000 }
+        style: { type: string, maxLength: 6000 }
+        systemSnippet: { type: string, maxLength: 6000 }
+        tags: { type: [array, "null"], items: { type: string, minLength: 1, maxLength: 24 }, maxItems: 12 }
+        builtin: { type: boolean }
+        createdAt: { type: string, format: date-time }
+      anyOf:
+        - required: [style]
+          properties: { style: { type: string, minLength: 1 } }
+        - required: [systemSnippet]
+          properties: { systemSnippet: { type: string, minLength: 1 } }
+    GitHubImportInput:
+      type: object
+      additionalProperties: false
+      x-go-type: githubRepo
+      required: [repo]
+      properties:
+        repo: { type: string, description: owner/repo 或 HTTPS 仓库地址 }
+    GitHubSkill:
+      type: object
+      additionalProperties: false
+      x-go-type: GitHubSkill
+      required: [fullName, name, description, url, stars, icon]
+      properties:
+        fullName: { type: string }
+        name: { type: string }
+        description: { type: string }
+        url: { type: string }
+        stars: { type: integer, minimum: 0 }
+        icon: { type: string }
+    AppSettings:
+      type: object
+      additionalProperties: false
+      x-go-type: AppSettings
+      required: [revision, modelReady, model, maxTokens, temperature, topP, presencePenalty, frequencyPenalty, replyLength, memoryTopK, memoryWeightSim, memoryWeightImp, memoryWeightRec, roamAutoPost, roamRestThreshold, roamEnergyDecay, uiDensity, reduceMotion, typewriter, enterToSend, showTimestamps, sceneBackground, theme]
+      properties:
+        revision: { type: integer, format: int64, minimum: 0 }
+        modelReady: { type: boolean }
+        model: { type: string }
+        maxTokens: { type: integer, minimum: 64, maximum: 4096 }
+        temperature: { type: number, minimum: 0, maximum: 2 }
+        topP: { type: number, exclusiveMinimum: 0, maximum: 1 }
+        presencePenalty: { type: number, minimum: -2, maximum: 2 }
+        frequencyPenalty: { type: number, minimum: -2, maximum: 2 }
+        replyLength: { type: string, enum: ["short", "normal", "long"] }
+        memoryTopK: { type: integer, minimum: 1, maximum: 20 }
+        memoryWeightSim: { type: number, minimum: 0, maximum: 1 }
+        memoryWeightImp: { type: number, minimum: 0, maximum: 1 }
+        memoryWeightRec: { type: number, minimum: 0, maximum: 1 }
+        roamAutoPost: { type: number, minimum: 0, maximum: 1 }
+        roamRestThreshold: { type: number, minimum: 5, maximum: 80 }
+        roamEnergyDecay: { type: number, minimum: 0.2, maximum: 3 }
+        uiDensity: { type: string, enum: ["compact", "comfortable"] }
+        reduceMotion: { type: boolean }
+        typewriter: { type: boolean }
+        enterToSend: { type: boolean }
+        showTimestamps: { type: boolean }
+        sceneBackground: { type: boolean }
+        theme: { type: string, enum: ["dark", "light", "system"] }
+    AppStats:
+      type: object
+      additionalProperties: false
+      x-go-type: AppStats
+      required: [personas, memories, posts, stories, skills, presets, roaming, avgAffection, ticks]
+      properties:
+        personas: { type: integer, minimum: 0 }
+        memories: { type: integer, minimum: 0 }
+        posts: { type: integer, minimum: 0 }
+        stories: { type: integer, minimum: 0 }
+        skills: { type: integer, minimum: 0 }
+        presets: { type: integer, minimum: 0 }
+        roaming: { type: integer, minimum: 0 }
+        avgAffection: { type: number }
+        ticks: { type: integer, minimum: 0 }
+    WorldSnapshot:
+      type: object
+      additionalProperties: false
+      x-go-type: snapshot
+      required: [personas, snapshots, memories, stories, posts, settings, roam, events, running, interval, ticks, skills, presets, groups, live, groupTicks, favorites]
+      properties:
+        personas: { type: object, additionalProperties: { $ref: "#/components/schemas/Persona" } }
+        snapshots: { type: object, additionalProperties: { type: [array, "null"], items: { $ref: "#/components/schemas/MemorySnapshot" } } }
+        memories: { type: object, additionalProperties: { type: [array, "null"], items: { $ref: "#/components/schemas/MemoryEntry" } } }
+        stories:
+          type: object
+          description: 剧本快照中的 messages 仅供预览。导出文件的 history 包含完整归档，在线读取使用 GET /v1/conversations/{id}/messages 翻页。
+          additionalProperties: { $ref: "#/components/schemas/StorySession" }
+        posts: { type: [array, "null"], items: { $ref: "#/components/schemas/OCPost" } }
+        settings: { $ref: "#/components/schemas/AppSettings" }
+        roam: { type: object, additionalProperties: { $ref: "#/components/schemas/RoamState" } }
+        events: { type: [array, "null"], items: { $ref: "#/components/schemas/RoamEvent" } }
+        running: { type: boolean }
+        interval: { type: integer }
+        ticks: { type: integer, minimum: 0 }
+        skills: { type: [array, "null"], items: { $ref: "#/components/schemas/Skill" } }
+        presets: { type: [array, "null"], items: { $ref: "#/components/schemas/Preset" } }
+        groups:
+          type: object
+          description: 房间快照中的 messages 仅供预览。导出文件的 history 包含完整归档，在线读取使用 GET /v1/conversations/{id}/messages 翻页。
+          additionalProperties: { $ref: "#/components/schemas/Group" }
+        live: { type: boolean }
+        groupTicks: { type: integer, minimum: 0 }
+        favorites: { type: [array, "null"], items: { type: string } }
+    ExportedPost:
+      type: object
+      additionalProperties: false
+      required: [id, content, tags, createdAt]
+      properties:
+        id: { type: string }
+        content: { type: string }
+        tags: { type: array, items: { type: string } }
+        createdAt: { type: integer, format: int64, description: Unix 秒 }
+    ExportedComment:
+      type: object
+      additionalProperties: false
+      required: [id, postId, content, createdAt]
+      properties:
+        id: { type: string }
+        postId: { type: string }
+        content: { type: string }
+        createdAt: { type: integer, format: int64, description: Unix 秒 }
+    PublicDataExport:
+      type: object
+      additionalProperties: false
+      required: [posts, comments, likedPostIds]
+      properties:
+        posts: { type: array, items: { $ref: "#/components/schemas/ExportedPost" } }
+        comments: { type: array, items: { $ref: "#/components/schemas/ExportedComment" } }
+        likedPostIds: { type: array, items: { type: string } }
+    AccountExport:
+      type: object
+      additionalProperties: false
+      required: [version, account, world, history, publicData]
+      properties:
+        version: { type: integer, const: 1 }
+        account: { $ref: "#/components/schemas/Account" }
+        world: { $ref: "#/components/schemas/WorldSnapshot" }
+        history: { type: array, items: { $ref: "#/components/schemas/ChatMessage" } }
+        publicData: { $ref: "#/components/schemas/PublicDataExport" }

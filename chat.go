@@ -96,8 +96,6 @@ func (a *App) seedGroups() {
 	a.groups[gScript.ID] = gScript
 
 	a.groupsLive = true
-	a.groupsStop = make(chan struct{})
-	go a.groupLoop(a.groupsStop)
 }
 
 func kindOf(role string) string {
@@ -112,23 +110,6 @@ func (a *App) personaNameLocked(id string) string {
 		return p.Name
 	}
 	return ""
-}
-
-func (a *App) groupLoop(stop chan struct{}) {
-	ticker := time.NewTicker(9 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-stop:
-			return
-		case <-ticker.C:
-			a.mu.Lock()
-			if a.groupsLive {
-				a.groupTickLocked()
-			}
-			a.mu.Unlock()
-		}
-	}
 }
 
 // groupTickLocked lets a random live room speak one line on its own. Called by
@@ -162,7 +143,7 @@ func (a *App) groupTickLocked() {
 	a.appendGroupMessageLocked(g, ChatMessage{
 		ID: uuid.New().String(), SessionID: g.ID, Role: "assistant",
 		PersonaID: speaker, PersonaName: a.personaNameLocked(speaker),
-		Content: lines[rand.Intn(len(lines))], Kind: "text",
+		Content: lines[rand.Intn(len(lines))], Kind: "text", Mock: true,
 		CreatedAt: time.Now(),
 	})
 }
@@ -178,9 +159,7 @@ func (a *App) groupIDsLocked() []string {
 
 func (a *App) appendGroupMessageLocked(g *Group, m ChatMessage) {
 	g.Messages = append(g.Messages, m)
-	if len(g.Messages) > 120 {
-		g.Messages = g.Messages[len(g.Messages)-120:]
-	}
+
 }
 
 // ─── Group APIs ──────────────────────────────────────────────────────────────
@@ -237,11 +216,32 @@ func (a *App) SendGroupMessage(groupID, content, kind, meta string) (*Group, err
 		responders = responders[:1]
 	}
 	for _, pid := range responders {
-		line := a.groupReplyLocked(pid, content)
+		line := ""
+		if a.settings.APIKey != "" {
+			p := a.personas[pid]
+			if p == nil {
+				continue
+			}
+			history := []map[string]string{{"role": "system", "content": a.buildSystemPromptLocked(p, "", a.settings.replyLimit(), g.Topic)}}
+			for _, m := range g.Messages[max(0, len(g.Messages)-10):] {
+				role := "user"
+				if m.PersonaID == pid && m.Role == "assistant" {
+					role = "assistant"
+				}
+				history = append(history, map[string]string{"role": role, "content": m.PersonaName + "：" + m.Content})
+			}
+			var err error
+			line, err = a.callAI(a.settings, history)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			line = sampleReply(a.personas[pid], content, g.Messages)
+		}
 		a.appendGroupMessageLocked(g, ChatMessage{
 			ID: uuid.New().String(), SessionID: g.ID, Role: "assistant",
 			PersonaID: pid, PersonaName: a.personaNameLocked(pid),
-			Content: line, Kind: "text", CreatedAt: time.Now().Add(300 * time.Millisecond),
+			Content: line, Kind: "text", Mock: a.settings.APIKey == "", CreatedAt: time.Now(),
 		})
 	}
 
@@ -251,28 +251,12 @@ func (a *App) SendGroupMessage(groupID, content, kind, meta string) (*Group, err
 	return &cp, nil
 }
 
-func (a *App) groupReplyLocked(personaID, userText string) string {
-	if rand.Float64() < 0.35 {
-		return "……"
-	}
-	lines := groupLines[personaID]
-	if len(lines) == 0 {
-		return "嗯，我在听。"
-	}
-	return lines[rand.Intn(len(lines))]
-}
-
 func (a *App) SetGroupsLive(live bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.groupsLive = live
-	if live && a.groupsStop == nil {
-		a.groupsStop = make(chan struct{})
-		go a.groupLoop(a.groupsStop)
-	}
-	if !live && a.groupsStop != nil {
-		close(a.groupsStop)
-		a.groupsStop = nil
+	for _, g := range a.groups {
+		g.Live = live
 	}
 	return nil
 }

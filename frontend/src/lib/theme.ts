@@ -4,60 +4,61 @@ import { api } from '../bridge'
 export type ThemeMode = 'dark' | 'light' | 'system'
 export type ResolvedTheme = 'dark' | 'light'
 
-const KEY = 'oly-theme'
+let current: ThemeMode = 'system'
+let saving: Promise<void> = Promise.resolve()
+let lastChange = 0
 
 export function resolveTheme(mode: ThemeMode): ResolvedTheme {
-  if (mode === 'system') {
-    return window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
-  }
-  return mode
+  if (mode !== 'system') return mode
+  return window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
 }
 
 export function applyTheme(mode: ThemeMode) {
+  current = mode
   const resolved = resolveTheme(mode)
   document.documentElement.dataset.theme = resolved
   document.documentElement.style.colorScheme = resolved
-  try { localStorage.setItem(KEY, mode) } catch { /* ignore */ }
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', resolved === 'dark' ? '#101622' : '#f6f4ed')
   window.dispatchEvent(new CustomEvent('oly-theme', { detail: mode }))
   return resolved
 }
 
 export function initTheme() {
-  let mode: ThemeMode = 'dark'
-  try { mode = (localStorage.getItem(KEY) as ThemeMode) || 'dark' } catch { /* ignore */ }
-  applyTheme(mode)
-  const mq = window.matchMedia('(prefers-color-scheme: light)')
-  const onChange = () => {
-    const cur = (localStorage.getItem(KEY) as ThemeMode) || 'dark'
-    if (cur === 'system') applyTheme('system')
-  }
-  mq.addEventListener?.('change', onChange)
+  applyTheme('system')
+  window.matchMedia('(prefers-color-scheme: light)').addEventListener?.('change', () => {
+    if (current === 'system') applyTheme(current)
+  })
 }
 
 export function useThemeMode() {
-  const [mode, setMode] = useState<ThemeMode>(() => {
-    try { return ((localStorage.getItem(KEY) as ThemeMode) || 'dark') } catch { return 'dark' }
-  })
+  const [, update] = useState(0)
   useEffect(() => {
-    const h = (e: Event) => setMode((e as CustomEvent).detail as ThemeMode)
-    window.addEventListener('oly-theme', h)
-    return () => window.removeEventListener('oly-theme', h)
+    const handler = () => update(count => count + 1)
+    window.addEventListener('oly-theme', handler)
+    return () => window.removeEventListener('oly-theme', handler)
   }, [])
- 	return mode
+  return current
 }
 
-/** Toggle dark/light with a circular reveal from the clicked point when supported. */
+/** Theme is owned by the account. Serialize rapid toggles and undo failures. */
 export function toggleThemeWithReveal(next: ThemeMode, x?: number, y?: number) {
-  const doc = document as Document & {
-    startViewTransition?: (cb: () => void) => { finished: Promise<void> }
-  }
-  if (!doc.startViewTransition || document.documentElement.dataset.reduceMotion === 'true') {
+  const previous = current
+  const change = ++lastChange
+  const root = document.documentElement
+  const reduce = root.dataset.reduceMotion === 'true' || window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  if (document.startViewTransition && !reduce) {
+    root.style.setProperty('--tx', String(x || window.innerWidth - 80) + 'px')
+    root.style.setProperty('--ty', String(y || 36) + 'px')
+    document.startViewTransition(() => { if (change === lastChange) applyTheme(next) })
+  } else {
     applyTheme(next)
-    api.getSettings().then(s => api.saveSettings({ ...s, theme: next })).catch(() => {})
-    return
   }
-  document.documentElement.style.setProperty('--tx', `${x ?? window.innerWidth - 80}px`)
-  document.documentElement.style.setProperty('--ty', `${y ?? 36}px`)
-  doc.startViewTransition(() => { applyTheme(next) })
-  api.getSettings().then(s => api.saveSettings({ ...s, theme: next })).catch(() => {})
+  const save = saving.then(async () => {
+    if (change !== lastChange) return
+    const settings = await api.getSettings()
+    await api.saveSettings({ ...settings, theme: next })
+    window.dispatchEvent(new Event('oly-settings'))
+  })
+  saving = save.catch(() => { if (change === lastChange) applyTheme(previous) })
+  return save
 }

@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=OLY Persona
+Comment=Open the OLY Persona chat service
+Comment[zh_CN]=连接 OLY 角色与故事服务
+TryExec=oly-persona
+Exec=oly-persona
+Icon=oly-persona
+Terminal=false
+Categories=Network;InstantMessaging;
+StartupNotify=true
+Actions=SoftwareRendering;
+
+[Desktop Action SoftwareRendering]
+Name=Start with software rendering
+Name[zh_CN]=使用兼容渲染启动
+Exec=oly-persona-software

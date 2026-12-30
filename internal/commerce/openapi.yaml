@@ -1,0 +1,477 @@
+openapi: 3.1.0
+info:
+  title: OLY 服务端计费接口
+  version: 1.1.0
+  description: 每日额度按 UTC 自然日、服务端发起请求的时间统计。响应时间采用 RFC 3339，金额为整数分。
+security:
+  - BillingSession: []
+  - BillingLocalSession: []
+paths:
+  /v1/billing/summary:
+    get:
+      operationId: billingSummary
+      summary: 查看当前权益、套餐目录及今日余额
+      responses:
+        "200":
+          description: 当日账单摘要
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BillingSummary" }
+        default: { $ref: "#/components/responses/BillingError" }
+  /v1/billing/usage:
+    get:
+      operationId: billingUsage
+      summary: 按预留序号从近到远查看本人已结算记录
+      parameters:
+        - $ref: "#/components/parameters/BillingCursor"
+        - $ref: "#/components/parameters/BillingLimit"
+      responses:
+        "200":
+          description: 已结算的请求，不含对话原文
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/BillingUsage" } }
+                  nextCursor: { type: integer, minimum: 1 }
+        default: { $ref: "#/components/responses/BillingError" }
+  /v1/billing/orders:
+    get:
+      operationId: billingOrders
+      summary: 查询本人订单
+      parameters:
+        - $ref: "#/components/parameters/BillingCursor"
+        - $ref: "#/components/parameters/BillingLimit"
+      responses:
+        "200":
+          description: 按创建时间倒序
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/BillingOrder" } }
+                  nextCursor: { type: integer, minimum: 1 }
+        default: { $ref: "#/components/responses/BillingError" }
+    post:
+      operationId: createBillingOrder
+      summary: 创建 Plus 订单或通过原幂等键获取订单
+      parameters:
+        - $ref: "#/components/parameters/BillingClient"
+        - $ref: "#/components/parameters/BillingIdempotency"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [planId]
+              properties:
+                planId: { type: string, const: plus }
+      responses:
+        "200":
+          description: 服务器定价，待支付订单的有效期为 30 分钟
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BillingOrder" }
+        "429": { $ref: "#/components/responses/BillingError" }
+        "503": { $ref: "#/components/responses/BillingError" }
+        default: { $ref: "#/components/responses/BillingError" }
+  /v1/billing/orders/{id}:
+    get:
+      operationId: billingOrder
+      summary: 查看本人指定订单的支付状态
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: 当前订单
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BillingOrder" }
+        "404": { $ref: "#/components/responses/BillingError" }
+        default: { $ref: "#/components/responses/BillingError" }
+  /v1/billing/webhook:
+    post:
+      operationId: billingPaymentNotification
+      summary: 支付适配器确认到账或全额退款
+      description: >-
+        仅供服务端调用。以 HMAC-SHA256 验证原始正文，时间误差不得超过 300 秒。重复投递相同业务事件仅处理一次。
+        超窗收款或付款人账号不可用时记录到账并进入人工核对。全额退款必须匹配已确认的原支付流水、金额、币种及付款时间。
+        若退款先于原付款通知到达，返回 409 payment_required，请先投递原付款再重试退款。
+      security:
+        - BillingWebhook: []
+      parameters:
+        - name: X-OLY-Timestamp
+          in: header
+          required: true
+          schema: { type: integer, format: int64 }
+          description: 本次投递的 Unix 秒数，每次重试重新签名
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [orderId, transactionId, amountFen, currency, paidAt, status]
+                  properties:
+                    orderId: { type: string, format: uuid }
+                    transactionId: { type: string, minLength: 1, maxLength: 128 }
+                    status: { type: string, const: paid }
+                    amountFen: { type: integer, minimum: 1 }
+                    currency: { type: string, const: CNY }
+                    paidAt: { type: string, format: date-time }
+                - type: object
+                  additionalProperties: false
+                  required: [orderId, transactionId, amountFen, currency, paidAt, status, refundId, refundedAt]
+                  properties:
+                    orderId: { type: string, format: uuid }
+                    transactionId: { type: string, minLength: 1, maxLength: 128, description: 原支付流水号 }
+                    status: { type: string, const: refunded }
+                    amountFen: { type: integer, minimum: 1, description: 必须与原订单金额相等 }
+                    currency: { type: string, const: CNY }
+                    paidAt: { type: string, format: date-time, description: 原付款时间 }
+                    refundId: { type: string, minLength: 1, maxLength: 128, description: 渠道唯一退款流水号 }
+                    refundedAt: { type: string, format: date-time, description: 渠道实际完成退款的时间 }
+      responses:
+        "200":
+          description: 事件已记录或相同通知已处理。待人工核对时也返回成功。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok: { type: boolean, const: true }
+        "403": { $ref: "#/components/responses/BillingError" }
+        "409": { $ref: "#/components/responses/BillingError" }
+        default: { $ref: "#/components/responses/BillingError" }
+  /v1/admin/billing/overview:
+    get:
+      operationId: adminBillingOverview
+      summary: 管理员查看有效 Plus 账户、今日计量、收退款及待核对数量
+      responses:
+        "200":
+          description: 当日已结算请求和已支付订单的汇总
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BillingOverview" }
+        default: { $ref: "#/components/responses/BillingError" }
+  /v1/admin/billing/orders:
+    get:
+      operationId: adminBillingOrders
+      summary: 管理员按用户、订单号或渠道流水号查单
+      description: 按订单创建顺序倒序返回。含当前权益、渠道支付及退款时间和核对记录，不返回收银链接。
+      parameters:
+        - name: q
+          in: query
+          description: 用户 ID、订单号、支付或退款流水号的完整值。省略时列出全部订单。
+          schema: { type: string, maxLength: 128 }
+        - name: review
+          in: query
+          description: 为 true 时仅返回存在未处理核对记录的订单
+          schema: { type: boolean, default: false }
+        - $ref: "#/components/parameters/BillingCursor"
+        - $ref: "#/components/parameters/BillingLimit"
+      responses:
+        "200":
+          description: 当前页的订单和核对记录
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/BillingAdminOrder" } }
+                  nextCursor: { type: integer, minimum: 1 }
+        default: { $ref: "#/components/responses/BillingError" }
+  /v1/admin/billing/reviews/{id}/resolve:
+    post:
+      operationId: adminResolveBillingReview
+      summary: 管理员确认发放待核对订单或保留退款后的既有权益
+      description: >-
+        fulfill 只适用于已收款、未退款且当前账号正常的待核对订单。preserve 只适用于已确认退款但权益来源存在歧义的核对记录。
+        两种操作均写入审计，不发起退款。原请求重试须保持请求编号及正文不变。
+      parameters:
+        - $ref: "#/components/parameters/BillingClient"
+        - $ref: "#/components/parameters/BillingIdempotency"
+        - name: id
+          in: path
+          required: true
+          description: 核对记录的 ID
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BillingReviewInput" }
+      responses:
+        "200":
+          description: 核对处理成功或相同请求已处理
+          content:
+            application/json:
+              schema: { type: boolean, const: true }
+        "403": { $ref: "#/components/responses/BillingError" }
+        "404": { $ref: "#/components/responses/BillingError" }
+        "409": { $ref: "#/components/responses/BillingError" }
+        default: { $ref: "#/components/responses/BillingError" }
+  /v1/admin/billing/grants:
+    get:
+      operationId: adminBillingGrantHistory
+      summary: 管理员分页核对已发放的 Plus 权益
+      parameters:
+        - name: userId
+          in: query
+          description: 按目标用户 ID 精确筛选
+          schema: { type: string, maxLength: 128 }
+        - $ref: "#/components/parameters/BillingCursor"
+        - $ref: "#/components/parameters/BillingLimit"
+      responses:
+        "200":
+          description: 按发放顺序倒序，包含原始事由和当时的到期时间
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/BillingGrant" } }
+                  nextCursor: { type: integer, minimum: 1 }
+        default: { $ref: "#/components/responses/BillingError" }
+    post:
+      operationId: adminBillingGrant
+      summary: 管理员向正常账户追加指定天数的 Plus 权益
+      parameters:
+        - $ref: "#/components/parameters/BillingClient"
+        - $ref: "#/components/parameters/BillingIdempotency"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [userId, days, reason]
+              properties:
+                userId: { type: string, minLength: 1, maxLength: 128 }
+                days: { type: integer, minimum: 1, maximum: 366 }
+                reason: { type: string, minLength: 1, maxLength: 512, description: UTF-8 编码后最多 512 字节 }
+      responses:
+        "200":
+          description: 首次发放时形成的回执
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [userId, expiresAt]
+                properties:
+                  userId: { type: string }
+                  expiresAt: { type: string, format: date-time }
+        "403": { $ref: "#/components/responses/BillingError" }
+        "409": { $ref: "#/components/responses/BillingError" }
+        default: { $ref: "#/components/responses/BillingError" }
+  /v1/admin/billing/grants/{id}/revoke:
+    post:
+      operationId: adminRevokeBillingGrant
+      summary: 撤销误发且仍能安全收回的赠送权益
+      description: >-
+        仅撤销可追溯、未过期且为账号最近一次权益变动的发放，保留此前权益和已使用时长。
+        旧版发放、已有后续变动或账号余额不符时返回 409 term_changed。
+      parameters:
+        - $ref: "#/components/parameters/BillingClient"
+        - $ref: "#/components/parameters/BillingIdempotency"
+        - name: id
+          in: path
+          required: true
+          description: 原发放记录的 ID
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BillingRevokeInput" }
+      responses:
+        "200":
+          description: 已撤销或相同请求已处理
+          content:
+            application/json:
+              schema: { type: boolean, const: true }
+        "403": { $ref: "#/components/responses/BillingError" }
+        "404": { $ref: "#/components/responses/BillingError" }
+        "409": { $ref: "#/components/responses/BillingError" }
+        default: { $ref: "#/components/responses/BillingError" }
+components:
+  securitySchemes:
+    BillingSession:
+      type: apiKey
+      in: cookie
+      name: __Host-oly_session
+    BillingLocalSession:
+      type: apiKey
+      in: cookie
+      name: oly_session
+    BillingWebhook:
+      type: apiKey
+      in: header
+      name: X-OLY-Signature
+      description: 'hex(HMAC-SHA256(secret, "webhook\n" + timestamp + "\n" + rawBody))'
+  parameters:
+    BillingLimit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    BillingCursor:
+      name: cursor
+      in: query
+      description: 上一页返回的 nextCursor，首页省略
+      schema: { type: integer, minimum: 1 }
+    BillingClient:
+      name: X-OLY-Client
+      in: header
+      required: true
+      schema: { type: string, const: web }
+    BillingIdempotency:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: 每次新操作生成独立 UUID，重试沿用原值
+      schema: { type: string, pattern: '^[A-Za-z0-9._:-]{8,128}$' }
+  responses:
+    BillingError:
+      description: 参数、身份、权限、幂等冲突、频率限制或服务错误
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code, message]
+            properties:
+              code: { type: string }
+              message: { type: string }
+  schemas:
+    BillingOverview:
+      type: object
+      required: [activePlus, requestsToday, tokensInToday, tokensOutToday, paidOrdersToday, revenueFenToday, refundedOrdersToday, refundedFenToday, netFenToday, openReviews]
+      properties:
+        activePlus: { type: integer, minimum: 0 }
+        requestsToday: { type: integer, minimum: 0 }
+        tokensInToday: { type: integer, minimum: 0 }
+        tokensOutToday: { type: integer, minimum: 0 }
+        paidOrdersToday: { type: integer, minimum: 0 }
+        revenueFenToday: { type: integer, minimum: 0, description: 当日确认的收款总额，含待核对收款 }
+        refundedOrdersToday: { type: integer, minimum: 0 }
+        refundedFenToday: { type: integer, minimum: 0, description: 渠道实际退款时间属于今日的退款总额 }
+        netFenToday: { type: integer, description: 当日收款减当日退款，可为负数 }
+        openReviews: { type: integer, minimum: 0, description: 全部尚未处理的核对记录数 }
+    BillingAdminOrder:
+      type: object
+      required: [order, userId, accountStatus, durationDays, reviews]
+      properties:
+        order: { $ref: "#/components/schemas/BillingOrder" }
+        userId: { type: string }
+        accountStatus: { type: string, enum: [active, suspended, deleted] }
+        durationDays: { type: integer, minimum: 1 }
+        transactionId: { type: string, description: 支付流水号 }
+        receivedAt: { type: string, format: date-time, description: 服务端首次确认收款的时间 }
+        refundId: { type: string, description: 退款流水号 }
+        refundReceivedAt: { type: string, format: date-time }
+        adjustment: { type: string, enum: [removed, expired, not_granted, review], description: 退款确认时对权益的处理方式，人工结果见 reviews }
+        termExpiresAt: { type: string, format: date-time, description: 此订单发放权益时的到期时间，旧版订单可能缺失 }
+        currentExpiry: { type: string, format: date-time, description: 账号当前仍未到期的权益截止时间 }
+        reviews: { type: array, items: { $ref: "#/components/schemas/BillingReview" } }
+    BillingReview:
+      type: object
+      required: [id, category, reason, createdAt]
+      properties:
+        id: { type: integer, minimum: 1 }
+        category: { type: string, enum: [payment, refund] }
+        reason: { type: string, enum: [inactive_account, outside_window, legacy_balance, later_changes] }
+        createdAt: { type: string, format: date-time }
+        action: { type: string, enum: [fulfill, preserve, refunded], description: 省略时仍待核对，refunded 仅由签名回调关闭未履约的付款核对 }
+        note: { type: string }
+        resolvedAt: { type: string, format: date-time }
+        resolvedBy: { type: string }
+    BillingReviewInput:
+      type: object
+      additionalProperties: false
+      required: [action, reason]
+      properties:
+        action: { type: string, enum: [fulfill, preserve] }
+        reason: { type: string, minLength: 1, maxLength: 512, description: 核对说明，UTF-8 编码后不超过 512 字节 }
+    BillingRevokeInput:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason: { type: string, minLength: 1, maxLength: 512, description: 撤销事由，UTF-8 编码后不超过 512 字节 }
+    BillingGrant:
+      type: object
+      required: [id, adminId, userId, days, reason, createdAt, expiresAt, revokeState]
+      properties:
+        id: { type: integer, minimum: 1 }
+        adminId: { type: string }
+        userId: { type: string }
+        days: { type: integer, minimum: 1, maximum: 366 }
+        reason: { type: string }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+        revokeState: { type: string, enum: [available, revoked, expired, legacy, changed] }
+        revokedAt: { type: string, format: date-time }
+        revokedBy: { type: string }
+        revokeReason: { type: string }
+        adjustedExpiry: { type: string, format: date-time, description: 本次撤销后权益截止时间 }
+    BillingPlan:
+      type: object
+      required: [id, name, dailyLimit, amountFen, durationDays]
+      properties:
+        id: { type: string, enum: [free, plus] }
+        name: { type: string }
+        dailyLimit: { type: integer, minimum: 1 }
+        amountFen: { type: integer, minimum: 0 }
+        durationDays: { type: integer, minimum: 0 }
+    BillingSummary:
+      type: object
+      required: [plan, plans, expiresAt, used, reserved, remaining, resetsAt, tokensIn, tokensOut, checkoutEnabled]
+      properties:
+        plan: { $ref: "#/components/schemas/BillingPlan" }
+        plans: { type: array, items: { $ref: "#/components/schemas/BillingPlan" } }
+        expiresAt: { type: [string, "null"], format: date-time }
+        used: { type: integer, minimum: 0 }
+        reserved: { type: integer, minimum: 0 }
+        remaining: { type: integer, minimum: 0 }
+        resetsAt: { type: string, format: date-time }
+        tokensIn: { type: integer, minimum: 0 }
+        tokensOut: { type: integer, minimum: 0 }
+        checkoutEnabled: { type: boolean }
+    BillingUsage:
+      type: object
+      required: [id, kind, model, tokensIn, tokensOut, createdAt]
+      properties:
+        id: { type: integer, minimum: 1 }
+        kind: { type: string }
+        model: { type: string }
+        tokensIn: { type: integer, minimum: 0 }
+        tokensOut: { type: integer, minimum: 0 }
+        createdAt: { type: string, format: date-time }
+    BillingOrder:
+      type: object
+      required: [id, planId, amountFen, currency, status, createdAt, expiresAt, paidAt]
+      properties:
+        id: { type: string, format: uuid }
+        planId: { type: string, const: plus }
+        amountFen: { type: integer, minimum: 1 }
+        currency: { type: string, const: CNY }
+        status: { type: string, enum: [pending, paid, expired, review, refunded], description: review 表示已收款但尚未发放权益，refunded 表示渠道已确认全额退款 }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+        paidAt: { type: [string, "null"], format: date-time }
+        refundedAt: { type: string, format: date-time }
+        checkoutUrl: { type: string, format: uri }

@@ -1,382 +1,453 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
-import { AnimatePresence, motion } from 'framer-motion'
-import {
-  Image as ImageIcon, Info, Mic, MoreHorizontal, Phone, Send, Smile, Sparkles,
-  Square, Video, X,
-} from 'lucide-react'
-import { api, type AppSettings, type ChatMessage, type Group, type Persona } from '../bridge'
-import { cn, useToast } from '../components/ui'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
+import { AnimatePresence } from 'framer-motion'
+import { ArrowDown, ArrowLeft, Brain, ChevronUp, Info, Plus, Search, Send, Smile, Sparkles, X } from 'lucide-react'
+import { api, type ChatMessage, type Group, type Persona, type RoomInput } from '../bridge'
+import { ApiError } from '../api/client'
+import { Avatar, SceneArt } from '../components/Artwork'
+import { useShellSettings } from '../components/Shell'
+import { RequestState, clientMessageId, errorText, useRemote } from '../components/remote'
+import { IconButton, cn, useMediaQuery, useToast } from '../components/ui'
 import { ChatList } from '../components/chat/ChatList'
+import { MessageSearch } from '../components/chat/MessageSearch'
+import { RoomEditor } from '../components/chat/RoomEditor'
+import { useMessageHistory } from '../components/chat/history'
 import {
-  CallOverlay, MessageBubble, ProfileDrawer, StickerPicker, TypingDots,
-  dayLabel, previewOf, useStickerFavorites, type Convo,
+  MessageBubble, ProfileDrawer, StickerPicker, TypingDots, dayLabel, moods, previewOf,
+  sceneOf, type Convo, type PickerTab,
 } from '../components/chat/parts'
 
-const MOOD: Record<string, string> = { happy: '愉快', calm: '平静', sad: '低落', angry: '恼火', tired: '疲惫', neutral: '平常' }
-
-const GREETING: Record<string, string> = {
-  'seed-1': '「……你来了。」她抬眼看你一下，又低下头去拨琴弦。',
-  'seed-2': '「来得正好！我刚把光系咒文改到第三版——你要不要当第一个试验品？」',
-}
+type Submission = { id: string; kind: 'text' | 'sticker'; text: string }
+type Pending = { request: Submission; before: ChatMessage[]; answer: string; error?: string }
+const PAGE_SIZE = 60
+const MAX_TEXT = 4000
 
 export function ChatPage() {
-  const toast = useToast()
-  const nav = useNavigate()
-  const [personas, setPersonas] = useState<Persona[]>([])
-  const [groups, setGroups] = useState<Group[]>([])
-  const [activeId, setActiveId] = useState('')
-  const [localMsgs, setLocalMsgs] = useState<Record<string, ChatMessage[]>>({})
-  const [settings, setSettings] = useState<AppSettings | null>(null)
-  const [typing, setTyping] = useState(false)
-  const [drawer, setDrawer] = useState(false)
-  const [call, setCall] = useState<'voice' | 'video' | null>(null)
-  const [input, setInput] = useState('')
-  const [picker, setPicker] = useState(false)
-  const [recording, setRecording] = useState(false)
-  const [recordSec, setRecordSec] = useState(0)
-  const [seen, setSeen] = useState<Record<string, string>>({})
-  const scrollRef = useRef<HTMLDivElement>(null)
-  const { favorites, collect } = useStickerFavorites()
+  const [params, setParams] = useSearchParams()
+  const mobile = useMediaQuery('(max-width: 767px)')
+  const people = useRemote('people', ['personas', 'chat'], api.listPersonas)
+  const rooms = useRemote('rooms', ['rooms'], api.listGroups)
+  const summaries = useRemote('summaries', ['chat', 'personas', 'read'], api.listConversations)
+  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const [pending, setPending] = useState<Record<string, Pending | undefined>>({})
+  const [editor, setEditor] = useState<{ kind: RoomInput['kind']; room?: Group }>()
+  const [createdRoom, setCreatedRoom] = useState('')
+  const settings = useShellSettings()
+  const streaming = settings?.typewriter !== false && !settings?.reduceMotion
+  const inFlight = useRef(new Set<string>())
+  // Dismissing an error or sending a sticker must not forget the identity of
+  // a text submission whose reply was lost. Keep only the last attempt per kind.
+  const retries = useRef(new Map<string, Submission>())
+  const personas = useMemo(() => new Map((people.data || []).map(p => [p.id, p])), [people.data])
+  const convos = useMemo<Convo[]>(() => {
+    const latest = new Map((summaries.data || []).map(item => [item.personaId, item]))
+    const direct: Convo[] = (people.data || []).map(p => {
+      const entry = latest.get(p.id)
+      return {
+        id: 'p:' + p.id, type: 'persona', name: p.name, avatar: p.avatar, persona: p,
+        subtitle: [moods[p.mood] || p.mood, p.coreAnchor].filter(Boolean).join(' · '),
+        lastText: previewOf(entry?.lastMessage), lastAt: entry?.lastMessage?.createdAt || p.updatedAt,
+        unread: entry?.unread || 0,
+      }
+    })
+    const groups: Convo[] = (rooms.data || []).map(group => {
+      const messages = group.messages || []
+      const last = messages[messages.length - 1]
+      return {
+        id: 'g:' + group.id, type: group.kind, name: group.name, avatar: group.icon, group,
+        subtitle: (group.memberIds?.length || 0) + ' 位角色 · ' + (group.live ? '自动演绎中' : '已暂停自动演绎'),
+        unread: 0, lastText: previewOf(last) || group.topic, lastAt: last?.createdAt || group.createdAt,
+      }
+    })
+    return [...direct, ...groups]
+  }, [people.data, rooms.data, summaries.data])
+  const requested = params.get('c')
+  const [initial, setInitial] = useState('')
+  const loading = people.loading || rooms.loading
+  const error = people.error || rooms.error || summaries.error
+  const activeId = requested || (mobile ? '' : initial)
+  const active = convos.find(item => item.id === activeId)
+  useEffect(() => {
+    if (!loading && !mobile && !convos.some(item => item.id === initial)) setInitial(convos[0]?.id || '')
+  }, [loading, convos, mobile, initial])
 
-  const load = () => {
-    api.listPersonas().then(list => {
-      setPersonas(list || [])
-      setActiveId(prev => prev || (list[0] ? 'p:' + list[0].id : ''))
-    }).catch(console.error)
-    api.listGroups().then(list => setGroups(list || [])).catch(console.error)
+  const reload = useCallback(async () => {
+    await Promise.all([people.refresh(), summaries.refresh(), rooms.refresh()])
+  }, [people.refresh, summaries.refresh, rooms.refresh])
+  const select = useCallback((id: string) => setParams({ c: id }, { replace: !mobile }), [setParams, mobile])
+  const create = useCallback((kind: RoomInput['kind']) => setEditor({ kind }), [])
+  const savedRoom = async (room: Group) => {
+    await rooms.refresh()
+    setEditor(undefined)
+    if (!editor?.room) {
+      // Start unfiltered so the new room is visible after a search or tab change.
+      setCreatedRoom(room.id)
+      setParams({ c: 'g:' + room.id }, { replace: !mobile })
+    }
   }
-  useEffect(load, [])
-  useEffect(() => { api.getSettings().then(setSettings).catch(() => {}) }, [])
-
-  // Poll rooms so AI-to-AI chatter appears live.
-  useEffect(() => {
-    const t = setInterval(() => { api.listGroups().then(list => setGroups(list || [])).catch(() => {}) }, 3200)
-    return () => clearInterval(t)
-  }, [])
-
-  const convos: Convo[] = useMemo(() => {
-    const nowIso = new Date().toISOString()
-    const pcs: Convo[] = personas.map(p => {
-      const msgs = localMsgs['p:' + p.id] || []
-      const last = msgs[msgs.length - 1]
-      return {
-        id: 'p:' + p.id, type: 'persona', name: p.name, avatar: p.avatar,
-        subtitle: `${MOOD[p.mood] || p.mood} · ${p.coreAnchor}`,
-        online: true, unread: 0,
-        lastText: previewOf(last) || '开始聊天吧',
-        lastAt: last?.createdAt || nowIso,
-        persona: p,
-      }
-    })
-    const gcs: Convo[] = groups.map(g => {
-      const msgs = g.messages || []
-      const last = msgs[msgs.length - 1]
-      const isActive = activeId === 'g:' + g.id
-      const mark = seen['g:' + g.id]
-      const unread = isActive || !mark ? 0 : msgs.filter(m => m.role !== 'user' && +new Date(m.createdAt) > +new Date(mark)).length
-      return {
-        id: 'g:' + g.id, type: (g.kind === 'script' ? 'script' : 'group') as Convo['type'],
-        name: g.name, avatar: g.icon,
-        subtitle: `${(g.memberIds || []).length + 1} 人 · ${g.live ? 'AI 演绎中' : '已暂停'}`,
-        online: g.live, unread,
-        lastText: previewOf(last) || g.topic,
-        lastAt: last?.createdAt || g.createdAt,
-        group: g,
-      }
-    })
-    return [...pcs, ...gcs]
-  }, [personas, groups, localMsgs, activeId, seen])
-
-  const active = convos.find(c => c.id === activeId)
-
-  const messages: ChatMessage[] = useMemo(() => {
-    if (!active) return []
-    if (active.type === 'persona') return localMsgs[active.id] || []
-    return active.group?.messages || []
-  }, [active, localMsgs])
-
-  // Load persisted history; fall back to a local greeting on first open.
-  useEffect(() => {
-    if (!active || active.type !== 'persona' || !active.persona) return
-    const p = active.persona
-    let alive = true
-    const seed = () => {
-      if (!alive) return
-      setLocalMsgs(prev => {
-        if ((prev[active.id] || []).length > 0) return prev
-        return {
-          ...prev,
-          [active.id]: [{
-            id: 'greet-' + p.id, sessionId: active.id, role: 'assistant',
-            personaId: p.id, personaName: p.name, kind: 'text',
-            content: GREETING[p.id] || `「${p.coreAnchor}」……你来了。`,
-            createdAt: new Date().toISOString(),
-          }],
+  const deletedRoom = async (id: string) => {
+    const key = 'g:' + id
+    retries.current.delete(key + ':text')
+    retries.current.delete(key + ':sticker')
+    setDrafts(prev => { const next = { ...prev }; delete next[key]; return next })
+    setPending(prev => { const next = { ...prev }; delete next[key]; return next })
+    setEditor(undefined)
+    setParams({}, { replace: true })
+    await rooms.refresh()
+  }
+  const send = async (convo: Convo, input: Omit<Submission, 'id'>, before: ChatMessage[], refresh: () => Promise<void>) => {
+    const key = convo.id
+    if (inFlight.current.has(key)) return
+    const slot = key + ':' + input.kind
+    const prior = retries.current.get(slot)
+    const request = prior?.text === input.text ? prior : { ...input, id: clientMessageId() }
+    retries.current.set(slot, request)
+    inFlight.current.add(key)
+    if (request.kind === 'text') setDrafts(prev => ({ ...prev, [key]: '' }))
+    setPending(prev => ({ ...prev, [key]: { request, before, answer: '' } }))
+    let frame: number | undefined
+    try {
+      if (convo.persona) {
+        let answer = ''
+        const append = (chunk: string) => {
+          answer += chunk
+          if (frame !== undefined) return
+          frame = requestAnimationFrame(() => {
+            frame = undefined
+            setPending(prev => {
+              const current = prev[key]
+              return current && current.request.id === request.id ? { ...prev, [key]: { ...current, answer } } : prev
+            })
+          })
         }
-      })
-    }
-    api.getPersonaMessages(p.id)
-      .then(hist => {
-        if (!alive) return
-        if (hist && hist.length > 0) setLocalMsgs(prev => ({ ...prev, [active.id]: hist }))
-        else seed()
-      })
-      .catch(seed)
-    return () => { alive = false }
-  }, [active?.id])
-
-  // Refresh AI status when settings are saved elsewhere.
-  useEffect(() => {
-    const h = () => api.getSettings().then(setSettings).catch(() => {})
-    window.addEventListener('oly-settings', h)
-    return () => window.removeEventListener('oly-settings', h)
-  }, [])
-
-  useEffect(() => {
-    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
-  }, [messages.length, typing, activeId])
-
-  useEffect(() => {
-    if (active) setSeen(prev => ({ ...prev, [active.id]: new Date().toISOString() }))
-  }, [activeId])
-
-  useEffect(() => {
-    if (!recording) return
-    const t = setInterval(() => setRecordSec(s => s + 1), 1000)
-    return () => clearInterval(t)
-  }, [recording])
-
-  const appendLocal = (id: string, m: ChatMessage) =>
-    setLocalMsgs(prev => ({ ...prev, [id]: [...(prev[id] || []), m] }))
-
-  const send = async (kind: 'text' | 'sticker' | 'voice' = 'text', content?: string, meta?: string) => {
-    if (!active) return
-    const text = (content ?? input).trim()
-    if (!text && kind === 'text') return
-    setInput('')
-
-    const now = new Date().toISOString()
-    const msg: ChatMessage = {
-      id: 'local-' + Date.now(), sessionId: active.id, role: 'user',
-      personaName: '我', content: text, kind, meta, createdAt: now,
-    }
-
-    if (active.type === 'persona' && active.persona) {
-      appendLocal(active.id, msg)
-      setTyping(true)
-      try {
-        const reply = await api.chat({ personaId: active.persona.id, message: kind === 'sticker' ? `[发来一个表情 ${text}]` : kind === 'voice' ? `[语音 ${meta} 秒]` : text })
-        appendLocal(active.id, reply)
-      } catch (e: any) {
-        const errText = String(e?.message || '发送失败')
-        appendLocal(active.id, {
-          id: 'err-' + Date.now(), sessionId: active.id, role: 'system',
-          content: errText, createdAt: new Date().toISOString(),
-        })
-        toast.push(errText, 'error')
-      } finally { setTyping(false) }
-      return
-    }
-
-    if (active.group) {
-      try {
-        const g = await api.sendGroupMessage(active.group.id, text, kind, meta || '')
-        setGroups(prev => prev.map(x => x.id === g.id ? g : x))
-      } catch (e: any) {
-        toast.push(String(e?.message || '发送失败'), 'error')
+        await api.chat({
+          personaId: convo.persona.id, message: request.text, kind: request.kind, clientMsgId: request.id,
+          meta: request.kind === 'sticker' ? request.text : undefined,
+        }, streaming ? append : undefined)
+        // Commit only server history, including timestamps, sticker metadata and IDs.
+        await Promise.all([refresh(), summaries.refresh(), people.refresh()])
+      } else if (convo.group) {
+        await api.sendGroupMessage(convo.group.id, request.text, request.kind, request.kind === 'sticker' ? request.text : '', request.id)
+        await Promise.all([rooms.refresh(), refresh()])
       }
+      retries.current.delete(slot)
+      setPending(prev => ({ ...prev, [key]: undefined }))
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'expired') retries.current.delete(slot)
+      if (request.kind === 'text') setDrafts(prev => ({ ...prev, [key]: prev[key] || request.text }))
+      setPending(prev => ({ ...prev, [key]: { request, before: [], answer: '', error: errorText(err) } }))
+    } finally {
+      if (frame !== undefined) cancelAnimationFrame(frame)
+      inFlight.current.delete(key)
     }
   }
-
-  const stopRecording = () => {
-    setRecording(false)
-    const sec = Math.max(1, recordSec)
-    setRecordSec(0)
-    send('voice', '语音消息', String(sec))
-  }
-
-  const insertEmoji = (e: string) => setInput(v => v + e)
-
-  const enterSends = settings?.enterToSend ?? true
 
   return (
-    <div className="flex h-[calc(100vh-44px)] overflow-hidden">
-      <ChatList
-        convos={convos}
-        activeId={activeId}
-        onSelect={id => { setActiveId(id); setDrawer(false) }}
-        onOpenSettings={() => nav('/settings')}
-      />
-
-      {!active ? (
-        <div className="grid flex-1 place-items-center text-[12px] text-muted">选择一个会话开始</div>
-      ) : (
-        <section className="flex min-w-0 flex-1 flex-col">
-          {/* Header */}
-          <header className="flex h-[66px] shrink-0 items-center gap-3 border-b border-border/70 px-5">
-            <div className="grid h-9 w-9 place-items-center rounded-full border border-border bg-field text-lg">{active.avatar}</div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h1 className="truncate font-serif text-[15.5px] text-bright">{active.name}</h1>
-                {active.type !== 'persona' && (
-                  <span className="tag text-[9px]">{active.type === 'script' ? '剧本' : '群聊'}</span>
-                )}
-                {active.group?.live && <span className="h-1.5 w-1.5 rounded-full bg-aurora animate-pulse-soft" title="AI 演绎中" />}
-              </div>
-              <p className="truncate text-[10.5px] text-muted">{active.subtitle}</p>
-            </div>
-            {active.type === 'persona' && (
-              <span className={cn('tag text-[9px]', settings?.apiKey ? 'tag-aurora' : '')} title={settings?.apiKey ? '已接入模型' : '当前为内置 mock'}>
-                {settings?.apiKey ? settings.model : 'mock'}
-              </span>
-            )}
-            <div className="ml-auto flex items-center gap-1">
-              <button className="btn-icon" aria-label="语音通话" title="语音通话" onClick={() => setCall('voice')}><Phone size={16} /></button>
-              <button className="btn-icon" aria-label="视频通话" title="视频通话" onClick={() => setCall('video')}><Video size={17} /></button>
-              <button className="btn-icon" aria-label="聊天资料" title="聊天资料" onClick={() => setDrawer(v => !v)}><Info size={16} /></button>
-              <button className="btn-icon" aria-label="更多"><MoreHorizontal size={17} /></button>
-            </div>
-          </header>
-
-          {/* Messages */}
-          <div ref={scrollRef} className="flex-1 overflow-y-auto px-6 py-5">
-            <div className="mx-auto max-w-[760px] space-y-4">
-              {active.type === 'persona' && !settings?.apiKey && (
-                <button onClick={() => nav('/settings')}
-                  className="flex w-full items-center justify-between rounded-md border border-accent-300/25 bg-accent-300/[0.06] px-3 py-2 text-left text-[10.5px] text-muted hover:text-body">
-                  <span>当前使用内置 mock 回复，还没有接入真实模型。</span>
-                  <span className="text-accent-200">去设置接入 →</span>
-                </button>
-              )}
-              {messages.map((m, i) => {
-                const prev = messages[i - 1]
-                const showDay = !prev || dayLabel(prev.createdAt) !== dayLabel(m.createdAt)
-                const showName = m.role !== 'user' && m.role !== 'system' && (!prev || prev.personaId !== m.personaId || prev.role === 'system')
-                return (
-                  <div key={m.id}>
-                    {showDay && (
-                      <div className="my-4 flex items-center justify-center">
-                        <span className="rounded-full border border-border/60 px-2.5 py-0.5 text-[9.5px] text-muted/60">{dayLabel(m.createdAt)}</span>
-                      </div>
-                    )}
-                    <MessageBubble
-                      m={m}
-                      persona={active.persona}
-                      showName={showName}
-                      collected={!!m.meta && favorites.includes(m.meta)}
-                      onCollect={emoji => {
-                        const added = collect(emoji)
-                        toast.push(added ? '已收藏这个表情' : '已经在收藏里了', added ? 'ok' : 'info')
-                      }}
-                    />
-                  </div>
-                )
-              })}
-              {typing && <TypingDots avatar={active.avatar} />}
-            </div>
+    <div className="flex h-full min-w-0 overflow-hidden">
+      <div className={cn('min-w-0 md:flex', mobile && requested ? 'hidden' : 'flex w-full md:w-auto')}>
+        <ChatList key={createdRoom} convos={convos} activeId={activeId} onSelect={select} onCreate={create}
+          loading={loading} error={error} refresh={reload} onLive={rooms.refresh} drafts={drafts} />
+      </div>
+      {active ? (
+        <Thread key={active.id} active={active} people={personas} draft={drafts[active.id] || ''}
+          pending={pending[active.id]} setDraft={value => {
+            retries.current.delete(active.id + ':text')
+            setDrafts(prev => ({ ...prev, [active.id]: value }))
+            if (pending[active.id]?.error) setPending(prev => ({ ...prev, [active.id]: undefined }))
+          }}
+          dismissError={() => setPending(prev => ({ ...prev, [active.id]: undefined }))}
+          manage={room => setEditor({ kind: room.kind, room })}
+          back={() => setParams({}, { replace: true })}
+          send={(request, before, refresh) => send(active, request, before, refresh)}
+          reloadSummary={summaries.refresh} />
+      ) : (!mobile || requested) && (
+        <div className="grid min-w-0 flex-1 place-items-center px-4 text-center">
+          <div>
+            <RequestState loading={loading} error={error} refresh={reload} label="正在打开会话" />
+            {!loading && !error && <p className="text-sm text-muted">{requested ? '此会话已不可用' : '选择会话或新建一个角色'}</p>}
+            {requested && <button className="btn-ghost mt-4" onClick={() => setParams({}, { replace: true })}><ArrowLeft size={14} />返回会话列表</button>}
+            {!loading && !convos.length && <Link className="btn-primary mt-4" to="/personas/new"><Plus size={14} />新建角色</Link>}
           </div>
-
-          {/* Composer */}
-          <div className="shrink-0 px-6 pb-5 pt-2">
-            <div className="mx-auto max-w-[760px]">
-              <div className="relative">
-                <AnimatePresence>
-                  {picker && (
-                    <StickerPicker
-                      favorites={favorites}
-                      onEmoji={insertEmoji}
-                      onSticker={e => { setPicker(false); send('sticker', e, e) }}
-                      onClose={() => setPicker(false)}
-                    />
-                  )}
-                </AnimatePresence>
-
-                <div className="rounded-xl border border-border bg-field shadow-card transition-colors focus-within:border-accent-300/45">
-                  <div className="flex items-center gap-1 px-2 pt-2">
-                    <button className="btn-icon h-7 w-7" aria-label="表情" title="表情"
-                      onClick={() => setPicker(p => !p)}><Smile size={15} /></button>
-                    <button className="btn-icon h-7 w-7" aria-label="贴纸" title="贴纸"
-                      onClick={() => setPicker(true)}><Sparkles size={14} /></button>
-                    <button className="btn-icon h-7 w-7" aria-label="图片" title="图片（演示中不可用）" disabled><ImageIcon size={14} /></button>
-                    <button className={cn('btn-icon h-7 w-7', recording && 'text-ember')} aria-label="语音" title="按住说话"
-                      onClick={() => { if (recording) stopRecording(); else { setRecording(true); setRecordSec(0) } }}>
-                      {recording ? <Square size={13} /> : <Mic size={15} />}
-                    </button>
-                    <span className="ml-auto text-[9.5px] text-muted/50">
-                      {enterSends ? 'Enter 发送' : '⌘/Ctrl + Enter 发送'}
-                    </span>
-                  </div>
-
-                  {recording ? (
-                    <div className="flex items-center gap-3 px-3.5 py-3">
-                      <span className="flex h-6 items-end gap-[3px]">
-                        {[6, 12, 18, 10, 22, 14, 8, 16, 11, 19, 9, 13].map((h, i) => (
-                          <span key={i} className="w-[2px] animate-wave rounded-full bg-ember/80" style={{ height: h, animationDelay: `${i * 70}ms` }} />
-                        ))}
-                      </span>
-                      <span className="font-mono text-[12px] tabular-nums text-body">{String(Math.floor(recordSec / 60)).padStart(2, '0')}:{String(recordSec % 60).padStart(2, '0')}</span>
-                      <span className="text-[10px] text-muted">正在录音…</span>
-                      <div className="ml-auto flex gap-2">
-                        <button onClick={() => { setRecording(false); setRecordSec(0) }} className="btn-ghost h-8 px-2 text-[11px]">取消</button>
-                        <button onClick={stopRecording} className="btn-primary h-8 px-3 text-[11px]">发送</button>
-                      </div>
-                    </div>
-                  ) : (
-                    <textarea
-                      rows={1}
-                      value={input}
-                      onChange={e => {
-                        setInput(e.target.value)
-                        e.target.style.height = 'auto'
-                        e.target.style.height = Math.min(110, e.target.scrollHeight) + 'px'
-                      }}
-                      onKeyDown={e => {
-                        if (e.key !== 'Enter') return
-                        if (enterSends ? !e.shiftKey : (e.metaKey || e.ctrlKey)) {
-                          e.preventDefault(); send()
-                        }
-                      }}
-                      placeholder={active.type === 'persona' ? `发消息给 ${active.name}…` : '发消息到房间…'}
-                      className="max-h-[110px] w-full resize-none bg-transparent px-3.5 py-2 text-[13px] leading-relaxed text-bright outline-none placeholder:text-muted/55"
-                      aria-label="消息输入"
-                    />
-                  )}
-
-                  {!recording && (
-                    <div className="flex items-center justify-between px-3 pb-2.5">
-                      <span className="text-[9.5px] text-muted/45">Shift + Enter 换行</span>
-                      <button
-                        onClick={() => send()}
-                        disabled={!input.trim()}
-                        className="btn-primary h-8 px-4 text-[11.5px]"
-                      >
-                        发送 <Send size={11} />
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
+        </div>
       )}
-
-      <AnimatePresence>
-        {drawer && active && (
-          <ProfileDrawer
-            convo={active}
-            onClose={() => setDrawer(false)}
-            onCall={mode => { setDrawer(false); setCall(mode) }}
-          />
-        )}
-      </AnimatePresence>
-
-      <AnimatePresence>
-        {call && active && (
-          <CallOverlay convo={active} mode={call} onClose={() => setCall(null)} />
-        )}
-      </AnimatePresence>
+      {editor && <RoomEditor {...editor} people={people} onClose={() => setEditor(undefined)}
+        onSaved={savedRoom} onDeleted={deletedRoom} />}
     </div>
+  )
+}
+
+function Thread({ active, people, draft, setDraft, pending, dismissError, back, send, reloadSummary, manage }: {
+  active: Convo; people: Map<string, Persona>; draft: string; setDraft: (text: string) => void
+  pending?: Pending; dismissError: () => void; back: () => void
+  send: (request: Omit<Submission, 'id'>, before: ChatMessage[], refresh: () => Promise<void>) => Promise<void>
+  reloadSummary: () => Promise<void>
+  manage: (room: Group) => void
+}) {
+  const toast = useToast()
+  const settings = useShellSettings()
+  const direct = active.persona
+  const header = useRef<HTMLElement>(null)
+  useEffect(() => {
+    if (window.matchMedia('(max-width: 767px)').matches) header.current?.focus({ preventScroll: true })
+  }, [])
+  const favorites = useRemote('favorites', ['favorites'], api.getFavorites)
+  const [drawer, setDrawer] = useState(false)
+  const [searching, setSearching] = useState(false)
+  const openEditor = useRef(false)
+  const [picker, setPicker] = useState<PickerTab | null>(null)
+  const [limit, setLimit] = useState(PAGE_SIZE)
+  const [away, setAway] = useState(false)
+  const [windowStart, setWindowStart] = useState<string>()
+  const conversationId = direct?.id || active.group!.id
+  const history = useMessageHistory(conversationId, direct ? 'chat' : 'rooms', away || limit > PAGE_SIZE)
+  const bottom = useRef(true)
+  const scroll = useRef<HTMLDivElement>(null)
+  const input = useRef<HTMLTextAreaElement>(null)
+  const previousHeight = useRef(0)
+  const favoriting = useRef(false)
+  const sending = !!pending && !pending.error
+  const unavailable = !settings || history.loading || !!history.error
+  const blocked = sending || unavailable
+  const messages = sending ? pending!.before : history.data
+  const defaultOffset = Math.max(0, messages.length - limit)
+  const pinned = away && windowStart ? messages.findIndex(m => m.id === windowStart) : -1
+  const offset = pinned < 0 ? defaultOffset : Math.min(defaultOffset, pinned)
+  const firstVisibleId = messages[offset]?.id
+  // While reading earlier messages, append updates below the current window.
+  // Dropping a row above the viewport would shift the user's reading position.
+  useLayoutEffect(() => {
+    setWindowStart(away ? firstVisibleId : undefined)
+  }, [away, firstVisibleId])
+  const enterSends = settings?.enterToSend !== false
+  const latestId = messages[messages.length - 1]?.id
+  const lastSeq = messages[messages.length - 1]?.seq
+  const lastRead = useRef(0)
+  useEffect(() => {
+    if (!direct || !lastSeq || !active.unread || sending || drawer || searching || picker || away || history.error) return
+    const mark = () => {
+      const el = scroll.current
+      if (document.hidden || !el || !el.clientHeight || el.closest('[inert]') || !document.hasFocus() || lastRead.current >= lastSeq) return
+      if (el.scrollHeight - el.scrollTop - el.clientHeight > 8) return
+      lastRead.current = lastSeq
+      void api.markRead(direct.id, lastSeq).then(reloadSummary).catch(() => { lastRead.current = 0 })
+    }
+    let timer = window.setTimeout(mark, 300)
+    const schedule = () => {
+      window.clearTimeout(timer)
+      timer = window.setTimeout(mark, 180)
+    }
+    const el = scroll.current
+    el?.addEventListener('scroll', schedule, { passive: true })
+    document.addEventListener('visibilitychange', schedule)
+    document.addEventListener('focusin', schedule)
+    window.addEventListener('focus', schedule)
+    return () => {
+      clearTimeout(timer)
+      el?.removeEventListener('scroll', schedule)
+      document.removeEventListener('visibilitychange', schedule)
+      document.removeEventListener('focusin', schedule)
+      window.removeEventListener('focus', schedule)
+    }
+  }, [active.unread, away, drawer, searching, picker, sending, history.error, lastSeq, direct?.id, reloadSummary])
+  const toEnd = () => {
+    if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight
+    bottom.current = true
+    setAway(false)
+  }
+  useLayoutEffect(() => {
+    const el = scroll.current
+    if (!el) return
+    if (previousHeight.current) {
+      el.scrollTop += el.scrollHeight - previousHeight.current
+      previousHeight.current = 0
+    } else if (bottom.current) toEnd()
+  }, [latestId, limit, sending, pending?.answer])
+  useLayoutEffect(() => {
+    const field = input.current
+    if (!field) return
+    field.style.height = 'auto'
+    field.style.height = Math.min(126, field.scrollHeight) + 'px'
+  }, [draft])
+  useEffect(() => {
+    if (!scroll.current || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => { if (bottom.current) toEnd() })
+    observer.observe(scroll.current)
+    return () => observer.disconnect()
+  }, [])
+  const collect = useCallback(async (emoji: string) => {
+    if (favoriting.current) return
+    favoriting.current = true
+    try {
+      const values = await api.toggleFavorite(emoji)
+      await favorites.refresh()
+      toast.push(values?.includes(emoji) ? '已收藏贴纸' : '已取消收藏')
+    } catch (err) { toast.push(errorText(err), 'error') }
+    finally { favoriting.current = false }
+  }, [favorites.refresh, toast])
+  const submit = (sticker?: string) => {
+    const text = sticker || draft.trim()
+    if (!text || blocked) return
+    const kind = sticker ? 'sticker' : 'text'
+    bottom.current = true
+    setLimit(PAGE_SIZE)
+    setAway(false)
+    setPicker(null)
+    void send({ kind, text }, messages.slice(-PAGE_SIZE), history.refresh)
+  }
+  const insert = (emoji: string) => {
+    const field = input.current
+    if (!field || blocked) return
+    const start = field.selectionStart
+    const next = draft.slice(0, start) + emoji + draft.slice(field.selectionEnd)
+    if (next.length > MAX_TEXT) return
+    setDraft(next)
+    setPicker(null)
+    requestAnimationFrame(() => {
+      field.focus({ preventScroll: true })
+      field.setSelectionRange(start + emoji.length, start + emoji.length)
+    })
+  }
+  return (
+    <section aria-label={active.name} className="relative flex min-w-0 flex-1 flex-col">
+      {settings?.sceneBackground !== false && (messages.length > 0 || sending) && (
+        <div className="thread-art"><SceneArt scene={sceneOf(active)} /></div>
+      )}
+      <header tabIndex={-1} ref={header} role="group" aria-label={active.name}
+        className="relative flex min-h-[68px] shrink-0 items-center gap-2 border-b border-border/70 px-2 py-2.5 outline-none sm:gap-3 sm:px-5 [@media(max-height:360px)]:min-h-0 [@media(max-height:360px)]:py-1">
+        <IconButton label="返回会话列表" className="md:hidden" onClick={back}><ArrowLeft size={19} /></IconButton>
+        <button className="flex min-w-0 items-center gap-3 text-left" onClick={() => setDrawer(true)} title="查看资料">
+          {direct ? <Avatar id={direct.id} icon={active.avatar} size={42} />
+            : <SceneArt scene={sceneOf(active)} className="h-[42px] w-[42px] shrink-0 rounded-[14px] border border-border" />}
+          <div className="min-w-0">
+            <h2 className="truncate text-[16px] font-medium text-bright">{active.name}</h2>
+            <p className="mt-0.5 truncate text-xs text-muted">{sending ? '正在回复…' : active.subtitle}</p>
+          </div>
+        </button>
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          {direct && settings?.modelReady && <span title={settings.model} className="mr-2 hidden max-w-[148px] truncate text-xs text-aurora lg:block">{settings.model}</span>}
+          {direct && <Link to={'/memory/' + direct.id} className="btn-icon hidden sm:inline-flex" title="记忆与快照" aria-label="记忆与快照"><Brain size={17}/></Link>}
+          <IconButton label="搜索消息" aria-haspopup="dialog" onClick={() => setSearching(true)}><Search size={17} /></IconButton>
+          <IconButton label="聊天资料" onClick={() => setDrawer(true)}><Info size={18} /></IconButton>
+        </div>
+      </header>
+
+      <div ref={scroll} tabIndex={0} role="region" aria-label="聊天记录"
+        className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4 [overflow-anchor:none] focus-visible:-outline-offset-2 sm:px-6 sm:py-6"
+        onScroll={e => {
+          const el = e.currentTarget
+          bottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64
+          setAway(!bottom.current)
+        }}>
+        <div className="message-list mx-auto max-w-[800px] space-y-4">
+          <RequestState {...history} label="正在加载聊天记录" />
+          {!history.loading && !history.error && messages.length === 0 && !sending && (
+            <div className="chat-intro mx-auto max-w-[425px] py-[clamp(1rem,6vh,5rem)] text-center">
+              <div className="relative mx-auto mb-5 w-full">
+                <SceneArt scene={sceneOf(active)} className="h-[clamp(86px,16vh,154px)] w-full rounded-lg border border-border" />
+                <Avatar id={direct?.id} icon={active.avatar} size={84} className="relative -mt-11 ring-4 ring-surface" />
+              </div>
+              <h3 className="display text-[23px]">{active.name}</h3>
+              <p className="mt-2 line-clamp-5 text-[14px] leading-7 text-body">{direct?.description || active.group?.topic || active.subtitle}</p>
+              {!!direct?.tags?.length && <div className="mt-3 flex flex-wrap justify-center gap-1.5">{direct.tags.map(tag => <span key={tag} className="tag">{tag}</span>)}</div>}
+            </div>
+          )}
+          {(offset > 0 || history.hasMore) && <div className="text-center"><button className="btn-outline btn-sm"
+            disabled={sending || history.paging} onClick={() => {
+              const preservePosition = () => {
+                previousHeight.current = scroll.current?.scrollHeight || 0
+                setLimit(value => Math.max(value, messages.length - offset) + PAGE_SIZE)
+              }
+              if (offset > 0) preservePosition()
+              else void history.loadOlder(preservePosition)
+            }}>
+            <ChevronUp size={13} />{history.paging ? '正在读取…' : '查看更早的消息'}
+          </button></div>}
+          {messages.slice(offset).map((message, index) => {
+            const previous = index > 0 ? messages[offset + index - 1] : null
+            const day = dayLabel(message.createdAt)
+            return (
+              <div key={message.id}>
+                {(!previous || dayLabel(previous.createdAt) !== day) && (
+                  <p className="mb-4 text-center text-xs text-muted"><span className="rounded-full bg-field/80 px-3 py-1">{day}</span></p>
+                )}
+                <MessageBubble message={message} persona={direct || people.get(message.personaId || '')}
+                  showName={!previous || previous.role !== message.role || previous.personaId !== message.personaId}
+                  timestamps={settings?.showTimestamps !== false} onCollect={collect}
+                  collected={message.kind === 'sticker' && !!favorites.data?.includes(message.meta || message.content)} />
+              </div>
+            )
+          })}
+          {sending && pending && (
+            <div className="space-y-4" role="status">
+              <div className="ml-auto w-fit max-w-[78%] text-right">
+                <div className="bubble-out message-body px-4 py-2 text-left text-sm">{pending.request.text}</div>
+                <span className="text-[11px] text-muted">正在发送</span>
+              </div>
+              <div className="flex items-start gap-2.5">
+                <Avatar id={direct?.id} icon={active.avatar} size={38} />
+                {pending.answer ? <div className="bubble-in message-body stream-caret min-w-0 max-w-[80%] px-4 py-2.5 text-sm">{pending.answer}</div> : <TypingDots />}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      <footer className="relative shrink-0 px-3 pb-3 pt-1 sm:px-6 sm:pb-5 [@media(max-height:360px)]:pb-1">
+        {away && <button className="btn-outline absolute bottom-full left-1/2 z-10 mb-3 h-9 -translate-x-1/2 rounded-full bg-raised text-xs shadow-card"
+          onClick={() => { setLimit(PAGE_SIZE); toEnd() }}>
+          <ArrowDown size={14} />回到最新
+        </button>}
+        <div className="relative mx-auto max-w-[800px]">
+          {pending?.error && (
+            <div role="alert" className="mb-2 flex max-h-[22dvh] flex-wrap items-center gap-1.5 overflow-y-auto rounded-md border border-ember/25 bg-raised px-3 py-2 text-xs text-ember">
+              <span className="min-w-[135px] flex-1">{pending.error}</span>
+              {/配额|额度|quota|限额/i.test(pending.error) && <Link to="/account" className="btn-ghost btn-sm">查看订阅</Link>}
+              <button disabled={blocked} className="btn-outline btn-sm" onClick={() => submit(pending.request.kind === 'sticker' ? pending.request.text : undefined)}>重试</button>
+              <IconButton label="关闭错误提示" onClick={dismissError}><X size={14}/></IconButton>
+            </div>
+          )}
+          <AnimatePresence>
+            {picker && <StickerPicker key={picker} initial={picker} favorites={favorites.data || []}
+              onEmoji={insert} onSticker={submit} onClose={() => setPicker(null)} disabled={blocked} />}
+          </AnimatePresence>
+          <div className="rounded-[20px] border border-border bg-raised shadow-card transition-colors focus-within:border-accent-300/60">
+            <textarea ref={input} rows={1} value={draft} onChange={e => setDraft(e.target.value)}
+              maxLength={MAX_TEXT} aria-label="消息输入" disabled={unavailable} readOnly={sending}
+              placeholder={sending ? '正在等待回复…' : history.error ? '聊天记录加载失败，请重试'
+                : history.loading ? '正在加载聊天记录…' : !settings ? '正在加载聊天设置…' : '发消息给 ' + active.name + '…'}
+              className="block max-h-[min(24dvh,126px)] min-h-11 w-full resize-none bg-transparent px-4 pb-1 pt-3 text-[15px] leading-6 text-bright outline-none placeholder:text-muted focus-visible:outline-none"
+              onKeyDown={e => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key !== 'Enter') return
+                if (enterSends ? !e.shiftKey : (e.ctrlKey || e.metaKey)) {
+                  e.preventDefault()
+                  submit()
+                }
+              }} />
+            <div className="flex items-center gap-1 px-2 pb-2">
+              <IconButton label="表情" data-picker aria-haspopup="dialog" disabled={blocked} aria-expanded={picker === 'emoji'} onClick={() => setPicker(picker === 'emoji' ? null : 'emoji')}><Smile size={18} /></IconButton>
+              <IconButton label="贴纸" data-picker aria-haspopup="dialog" disabled={blocked} aria-expanded={picker === 'stickers'} onClick={() => setPicker(picker === 'stickers' ? null : 'stickers')}><Sparkles size={17} /></IconButton>
+              <div className="ml-auto mr-2 text-[11px] text-muted">
+                {!settings ? <button className="btn-ghost btn-sm px-1" onClick={() => window.dispatchEvent(new Event('oly-settings'))}>重试设置</button>
+                  : draft.length > MAX_TEXT - 300 ? draft.length + ' / ' + MAX_TEXT
+                  : <span className="hidden lg:inline">{enterSends ? 'Enter 发送 · Shift + Enter 换行' : 'Ctrl + Enter 发送'}</span>}
+              </div>
+              <button className="btn-primary h-9 rounded-[14px] px-4" disabled={blocked || !draft.trim()} onClick={() => submit()}>
+                发送 <Send size={14} />
+              </button>
+            </div>
+          </div>
+        </div>
+      </footer>
+      {searching && <MessageSearch id={conversationId} name={active.name} onClose={() => setSearching(false)} />}
+      <AnimatePresence onExitComplete={() => {
+        // Let the profile release its focus trap before mounting the editor.
+        if (openEditor.current && active.group) manage(active.group)
+        openEditor.current = false
+      }}>
+        {drawer && <ProfileDrawer convo={active} people={people} busy={sending} onClose={() => setDrawer(false)}
+          onManage={() => { openEditor.current = true; setDrawer(false) }}
+          onClear={async () => { await Promise.all([history.refresh(), reloadSummary()]); dismissError() }} />}
+      </AnimatePresence>
+    </section>
   )
 }

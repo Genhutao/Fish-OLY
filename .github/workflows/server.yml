@@ -1,0 +1,60 @@
+name: Server and shared UI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: server-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - name: Server and contract
+        run: |
+          go mod verify
+          go vet ./...
+          go test -race -timeout 10m ./...
+      - name: Type-safe frontend
+        working-directory: frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run schema
+          git diff --exit-code src/api/schema.d.ts
+          pnpm run typecheck
+          pnpm run build
+      - name: Browser regression
+        working-directory: frontend
+        run: |
+          (cd .. && go build -o bin/olyd .)
+          pnpm exec playwright install --with-deps chromium
+          OLY_E2E_BINARY=../bin/olyd pnpm run test:e2e
+      - name: Package server
+        env:
+          OLY_REUSE_WEB: "1"
+        run: |
+          bash scripts/server.sh linux amd64
+          bash scripts/server.sh windows amd64
+          go test -tags bundle ./...
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oly-server
+          path: bin/server/
+          if-no-files-found: error

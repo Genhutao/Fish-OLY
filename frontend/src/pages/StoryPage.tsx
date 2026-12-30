@@ -1,126 +1,127 @@
-import { useState, useEffect } from 'react'
-import { useNavigate } from 'react-router-dom'
-import { Plus, BookOpen, Users, Sparkles } from 'lucide-react'
-import { api, type StorySession, type Persona } from '../bridge'
-import { Button, EmptyState, PageHeader, cn } from '../components/ui'
+import { useState } from 'react'
+import { Link, useNavigate } from 'react-router-dom'
+import { BookOpen, Check, Plus, Trash2 } from 'lucide-react'
+import { api, type StorySession } from '../bridge'
+import { Avatar } from '../components/Artwork'
+import { RequestState, errorText, useRemote } from '../components/remote'
+import { Button, EmptyState, Field, IconButton, Modal, PageHeader, cn, useToast } from '../components/ui'
 
 export function StoryPage() {
   const nav = useNavigate()
-  const [stories, setStories] = useState<StorySession[]>([])
-  const [personas, setPersonas] = useState<Persona[]>([])
+  const toast = useToast()
+  const remote = useRemote('stories', ['stories', 'personas'], async () => {
+    const [stories, personas] = await Promise.all([api.listStories(), api.listPersonas()])
+    return { stories: stories || [], personas: personas || [] }
+  })
+  const personas = remote.data?.personas || []
+  const stories = remote.data?.stories || []
   const [creating, setCreating] = useState(false)
+  const [deleting, setDeleting] = useState<StorySession>()
+  const [saving, setSaving] = useState(false)
   const [form, setForm] = useState({ title: '', description: '', userRole: '' })
-  const [selectedPersonas, setSelectedPersonas] = useState<string[]>([])
-
-  useEffect(() => {
-    api.listStories().then(setStories)
-    api.listPersonas().then(setPersonas)
-  }, [])
-
-  const togglePersona = (id: string) => {
-    setSelectedPersonas(p => p.includes(id) ? p.filter(x => x !== id) : [...p, id])
+  const [selected, setSelected] = useState<string[]>([])
+  const cast = personas.filter(p => selected.includes(p.id))
+  const userRole = cast.some(p => p.id === form.userRole) ? form.userRole : ''
+  const valid = !!form.title.trim() && cast.some(p => p.id !== userRole)
+  const toggle = (id: string) => {
+    if (id === userRole) setForm({ ...form, userRole: '' })
+    setSelected(cast.some(p => p.id === id) ? selected.filter(value => value !== id) : [...selected, id])
   }
-
   const create = async () => {
-    if (!form.title.trim() || selectedPersonas.length === 0) return
-    const s = await api.createStory(form.title, form.description, selectedPersonas, form.userRole)
-    nav(`/story/${s.id}`)
+    if (!valid || saving) return
+    setSaving(true)
+    try {
+      const story = await api.createStory(form.title.trim(), form.description.trim(), cast.map(p => p.id), userRole)
+      nav('/story/' + story.id)
+    } catch (err) { toast.push(errorText(err), 'error') }
+    finally { setSaving(false) }
   }
-
+  const remove = async () => {
+    if (!deleting || saving) return
+    setSaving(true)
+    try {
+      await api.deleteStory(deleting.id)
+      setDeleting(undefined)
+      await remote.refresh()
+      toast.push('剧情已删除')
+    } catch (err) { toast.push(errorText(err), 'error') }
+    finally { setSaving(false) }
+  }
   return (
-    <div className="mx-auto max-w-[1120px] px-8 py-7">
-      <PageHeader
-        title="剧情演绎"
-        subtitle="邀请多位角色进入同一场景，你也可以是其中一人。每轮由各角色依次回应。"
-        actions={<Button onClick={() => setCreating(v => !v)} icon={<Plus size={14} />}>新剧情</Button>}
-      />
-
-      {/* Create form */}
-      {creating && (
-        <div className="card p-5 mb-6 animate-slide-up space-y-4">
-          <h2 className="text-base font-semibold text-bright">创建新剧情</h2>
-          <div className="grid grid-cols-2 gap-4">
-            <div>
-              <label className="label">剧情标题</label>
-              <input className="input" placeholder="如：月夜密林中的相遇"
-                value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} />
-            </div>
-            <div>
-              <label className="label">你扮演的角色（可选）</label>
-              <select className="input" value={form.userRole}
-                onChange={e => setForm({ ...form, userRole: e.target.value })}>
-                <option value="">— 旁白 / 不扮演 —</option>
-                {selectedPersonas.map(pid => {
-                  const p = personas.find(x => x.id === pid)
-                  return p ? <option key={p.id} value={p.id}>{p.avatar} {p.name}</option> : null
-                })}
-              </select>
-            </div>
-          </div>
-          <div>
-            <label className="label">剧情描述 / 背景设定</label>
-            <textarea className="input min-h-[80px]" placeholder="简短描述故事背景、地点、氛围…"
-              value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} />
-          </div>
-          <div>
-            <label className="label">邀请角色（至少 1 个）</label>
-            <div className="grid grid-cols-3 gap-2 mt-1">
-              {personas.length === 0 ? (
-                <p className="text-muted text-sm col-span-3">先在「人设」页创建角色</p>
-              ) : personas.map(p => {
-                const sel = selectedPersonas.includes(p.id)
-                return (
-                  <button key={p.id} onClick={() => togglePersona(p.id)}
-                    className={`flex items-center gap-2 px-3 py-2 rounded-md text-sm transition-all border ${sel ? 'bg-accent-300/12 border-accent-300/40 text-accent-200' : 'bg-surface border-border text-muted hover:border-border/80 hover:text-body'}`}>
-                    <span>{p.avatar}</span>
-                    <span className="truncate">{p.name}</span>
-                    {sel && <span className="ml-auto text-accent-400 text-xs">✓</span>}
-                  </button>
-                )
-              })}
-            </div>
-          </div>
-          <div className="flex justify-end gap-3">
-            <button onClick={() => setCreating(false)} className="btn-ghost">取消</button>
-            <button onClick={create}
-              disabled={!form.title.trim() || selectedPersonas.length === 0}
-              className="btn-primary">
-              开始演绎
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Story list */}
-      {stories.length === 0 ? (
-        <EmptyState
-          icon={<BookOpen size={20} />}
-          title="还没有剧情"
-          description="设定一个场景，邀请两位角色，故事会从第一句话开始。"
-          action={<Button size="sm" onClick={() => setCreating(true)} icon={<Plus size={13} />}>新剧情</Button>}
-        />
+    <div className="mx-auto max-w-[1050px] px-8 py-7">
+      <PageHeader title="剧情演绎" subtitle="为角色安排一场相遇。你可以担任旁白，也可以亲自扮演其中一位。"
+        actions={<Button onClick={() => setCreating(true)} icon={<Plus size={14}/>}>新剧情</Button>} />
+      <RequestState {...remote} label="正在读取剧情" />
+      {remote.data && (!stories.length ? (
+        <EmptyState icon={<BookOpen size={22}/>} title="还没有剧情" description="设定一个场景，选择出演角色，写下故事的第一句话。"
+          action={<Button variant="outline" onClick={() => setCreating(true)}>创建第一段剧情</Button>} />
       ) : (
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-          {stories.map(s => {
-            const chars = (s.personaIds || []).map(pid => personas.find(p => p.id === pid)).filter(Boolean) as Persona[]
+        <div className="grid gap-4 lg:grid-cols-2">
+          {stories.map(story => {
+            const actors = personas.filter(p => story.personaIds?.includes(p.id))
             return (
-              <div key={s.id} onClick={() => nav(`/story/${s.id}`)}
-                className="card card-hover cursor-pointer p-5">
-                <div className="mb-2 flex items-start justify-between">
-                  <h3 className="display text-[16px]">{s.title}</h3>
-                  <span className="text-[10px] text-muted">{(s.messages || []).length} 条消息</span>
+              <article key={story.id} className="card card-hover relative flex min-w-0 flex-col p-5">
+                <div className="flex items-center gap-3">
+                  <BookOpen size={18} className="shrink-0 text-accent-300" />
+                  <h2 className="display min-w-0 flex-1 truncate text-lg"><Link to={'/story/' + story.id} className="after:absolute after:inset-0">{story.title}</Link></h2>
+                  <IconButton label={'删除剧情 ' + story.title} onClick={() => setDeleting(story)} className="relative ml-auto hover:text-ember"><Trash2 size={15}/></IconButton>
                 </div>
-                <p className="mb-3 line-clamp-2 text-[11.5px] leading-relaxed text-muted">{s.description || '未填写场景描述'}</p>
-                <div className="flex items-center gap-1.5 border-t border-border/60 pt-3">
-                  <Users size={11} className="text-muted/70" />
-                  {chars.map(p => <span key={p.id} className="text-base">{p.avatar}</span>)}
-                  <span className="ml-1 text-[10.5px] text-muted">{chars.map(p => p.name).join('、')}</span>
-                </div>
-              </div>
+                <p className="mb-5 mt-2 line-clamp-3 text-[13px] leading-6 text-muted">{story.description || '未填写场景描述'}</p>
+                <footer className="mt-auto flex items-center gap-3 border-t border-border/60 pt-3">
+                  <div className="flex -space-x-2">{actors.map(p => <Avatar key={p.id} id={p.id} icon={p.avatar} size={30}/>)}</div>
+                  <span className="truncate text-xs text-body">{actors.map(p => p.name).join('、') || '出演角色已移除'}</span>
+                  <time className="ml-auto shrink-0 text-xs text-muted">{new Date(story.createdAt).toLocaleDateString('zh-CN')}</time>
+                </footer>
+              </article>
             )
           })}
         </div>
-      )}
+      ))}
+      <Modal title="新剧情" open={creating} onClose={() => { if (!saving) setCreating(false) }}
+        description="最多邀请六位角色，至少保留一位由 AI 扮演。"
+        footer={<><Button variant="ghost" disabled={saving} onClick={() => setCreating(false)}>取消</Button>
+          <Button onClick={create} disabled={!valid} loading={saving}>开始演绎</Button></>}>
+        <fieldset className="min-w-0 space-y-4" disabled={saving}>
+          <Field label="剧情标题">
+            <input className="input" data-autofocus required maxLength={100} placeholder="月夜密林中的相遇"
+              value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} />
+          </Field>
+          <Field label="背景设定">
+            <textarea className="input min-h-[92px]" maxLength={6000} placeholder="故事发生的地点和氛围…"
+              value={form.description} onChange={e => setForm({ ...form, description: e.target.value })}/>
+          </Field>
+          <div>
+            <p className="label">出演角色 · 已选 {cast.length} / 6</p>
+            {!personas.length ? <Link to="/personas/new" className="btn-outline btn-sm">先创建角色</Link> : (
+              <div className="grid max-h-[26dvh] grid-cols-1 gap-2 overflow-y-auto overscroll-contain sm:grid-cols-2">
+                {personas.map(p => {
+                  const active = selected.includes(p.id)
+                  return (
+                    <button key={p.id} disabled={!active && cast.length >= 6} aria-pressed={active} onClick={() => toggle(p.id)}
+                      className={cn('flex min-h-12 items-center gap-2 rounded-md border px-3 py-2 text-sm transition-colors',
+                        active ? 'border-accent-300/40 bg-accent-300/10 text-accent-200' : 'border-border bg-surface text-body hover:border-accent-300/25')}>
+                      <Avatar id={p.id} icon={p.avatar} size={30}/><span className="truncate">{p.name}</span>
+                      {active && <Check size={14} className="ml-auto shrink-0"/>}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+          <Field label="你的身份" hint={cast.length < 2 ? '邀请两位及以上角色后，可以选择自己扮演的角色。' : undefined}>
+            <select className="input" value={userRole} onChange={e => setForm({ ...form, userRole: e.target.value })}>
+              <option value="">旁白</option>
+              {cast.map(p => <option key={p.id} value={p.id} disabled={cast.length < 2}>{p.avatar} {p.name}</option>)}
+            </select>
+          </Field>
+          {userRole && !valid && !!form.title.trim() && <p className="text-xs text-ember">还需要一位由 AI 扮演的角色。</p>}
+        </fieldset>
+      </Modal>
+      <Modal title="删除剧情" open={!!deleting} onClose={() => { if (!saving) setDeleting(undefined) }}
+        footer={<><Button variant="ghost" disabled={saving} onClick={() => setDeleting(undefined)}>取消</Button>
+          <Button variant="danger" loading={saving} onClick={remove}>确认删除</Button></>}>
+        <p className="text-sm">「{deleting?.title}」和全部剧情消息将被删除，无法恢复。</p>
+      </Modal>
     </div>
   )
 }

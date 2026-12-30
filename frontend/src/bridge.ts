@@ -1,293 +1,126 @@
-// Wails runtime bindings are generated at build time.
-// This thin adapter keeps components from importing generated code directly.
-// In `wails dev` / `wails build`, the generated bindings live under
-// ../bindings — we re-export the App methods with graceful fallbacks for
-// browser-only development.
+import type { components } from './api/schema'
+import { generate, request, requestId } from './api/client'
 
-export interface Persona {
-  id: string
-  name: string
-  avatar: string
-  description: string
-  personality: string
-  coreAnchor: string
-  tags: string[] | null
-  createdAt: string
-  updatedAt: string
-  affection: number
-  mood: string
-  evoVersion: number
-  presetId: string
-  skillIds: string[] | null
-}
+export type Persona = components['schemas']['Persona']
+export type Skill = components['schemas']['Skill']
+export type GitHubSkill = components['schemas']['GitHubSkill']
+export type Group = components['schemas']['Group']
+export type Preset = components['schemas']['Preset']
+export type RoamScene = components['schemas']['RoamScene']
+export type RoamEvent = components['schemas']['RoamEvent']
+export type RoamPersona = components['schemas']['RoamPersona']
+export type RoamView = components['schemas']['RoamView']
+export type MemoryEntry = components['schemas']['MemoryEntry']
+export type MemorySnapshot = components['schemas']['MemorySnapshot']
+export type ChatMessage = components['schemas']['ChatMessage']
+export type StorySession = components['schemas']['StorySession']
+export type OCPost = components['schemas']['OCPost']
+export type OCComment = components['schemas']['OCComment']
+export type AppSettings = components['schemas']['AppSettings']
+export type AppStats = components['schemas']['AppStats']
+export type ChatRequest = components['schemas']['MessageInput'] & { personaId: string; clientMsgId?: string }
 
-export interface Skill {
-  id: string
-  name: string
-  icon: string
-  category: string
-  description: string
-  prompt: string
-  source?: string
-  builtin: boolean
-  createdAt: string
-}
 
-export interface GitHubSkill {
-  fullName: string
-  name: string
-  description: string
-  url: string
-  stars: number
-  icon: string
-}
+export type Conversation = components['schemas']['Conversation']
 
-export interface Group {
-  id: string
-  name: string
-  icon: string
-  kind: 'group' | 'script'
-  sceneId: string
-  topic: string
-  memberIds: string[] | null
-  messages: ChatMessage[] | null
-  live: boolean
-  createdAt: string
-}
+const get = <T>(path: string) => request<T>('/v1/' + path)
+const post = <T>(path: string, body?: unknown) => request<T>('/v1/' + path, { method: 'POST', body })
+const put = <T>(path: string, body: unknown) => request<T>('/v1/' + path, { method: 'PUT', body })
+const remove = async (path: string) => { await request('/v1/' + path, { method: 'DELETE' }) }
+const enc = encodeURIComponent
+const role = (id: string) => 'personas/' + enc(id)
 
-export interface Preset {
-  id: string
-  name: string
-  icon: string
-  description: string
-  scenario: string
-  style: string
-  systemSnippet: string
-  tags: string[] | null
-  builtin: boolean
-  createdAt: string
-}
-
-export interface RoamScene {
-  id: string
-  name: string
-  icon: string
-  description: string
-  ambience: string
-}
-
-export interface RoamEvent {
-  id: string
-  personaId: string
-  personaName: string
-  avatar: string
-  sceneId: string
-  sceneName: string
-  kind: 'move' | 'action' | 'rest' | 'wake' | 'post'
-  content: string
-  createdAt: string
-}
-
-export interface RoamPersona {
-  personaId: string
-  name: string
-  avatar: string
-  mood: string
-  affection: number
-  sceneId: string
-  sceneName: string
-  status: 'roaming' | 'resting'
-  activity: string
-  energy: number
-}
-
-export interface RoamView {
-  running: boolean
-  interval: number
-  tick: number
-  scenes: RoamScene[] | null
-  personas: RoamPersona[] | null
-  events: RoamEvent[] | null
-}
-
-export interface MemoryEntry {
-  id: string
-  personaId: string
-  content: string
-  tags: string[] | null
-  important: number
-  createdAt: string
-}
-
-export interface MemorySnapshot {
-  id: string
-  personaId: string
-  version: number
-  reason: string
-  state: Persona
-  createdAt: string
-}
-
-export interface ChatMessage {
-  id: string
-  sessionId: string
-  role: string
-  personaId?: string
-  personaName?: string
-  content: string
-  strategy?: string
-  kind?: 'text' | 'sticker' | 'voice' | 'system'
-  meta?: string
-  mock?: boolean
-  createdAt: string
-}
-
-export interface StorySession {
-  id: string
-  title: string
-  description: string
-  personaIds: string[] | null
-  userRole: string
-  messages: ChatMessage[] | null
-  createdAt: string
-}
-
-export interface OCPost {
-  id: string
-  authorId: string
-  author: string
-  avatar: string
-  content: string
-  tags: string[] | null
-  likes: number
-  comments: OCComment[] | null
-  createdAt: string
-  isAI: boolean
-}
-
-export interface OCComment {
-  id: string
-  authorId: string
-  author: string
-  avatar: string
-  content: string
-  createdAt: string
-  isAI: boolean
-}
-
-export interface AppSettings {
-  apiEndpoint: string
-  apiKey: string
-  model: string
-  maxTokens: number
-  temperature: number
-  topP: number
-  presencePenalty: number
-  frequencyPenalty: number
-  replyLength: 'short' | 'normal' | 'long'
-  memoryTopK: number
-  memoryWeightSim: number
-  memoryWeightImp: number
-  memoryWeightRec: number
-  roamAutoPost: number
-  roamRestThreshold: number
-  roamEnergyDecay: number
-  uiDensity: 'compact' | 'comfortable'
-  reduceMotion: boolean
-  typewriter: boolean
-  enterToSend: boolean
-  showTimestamps: boolean
-  sceneBackground: boolean
-  theme: 'dark' | 'light' | 'system'
-  githubToken: string
-}
-
-export interface AppStats {
-  personas: number
-  memories: number
-  posts: number
-  stories: number
-  skills: number
-  presets: number
-  roaming: number
-  avgAffection: number
-  ticks: number
-}
-
-export interface ChatRequest {
-  personaId: string
-  message: string
-}
-
-type Fn = (...args: any[]) => Promise<any>
-const bridge: Record<string, Fn> =
-  (window as any).go?.main?.App ?? {}
-
-async function call(name: string, ...args: any[]): Promise<any> {
-  const fn = bridge[name]
-  if (!fn) {
-    throw new Error(`backend method not bound: ${name}`)
-  }
-  return fn(...args)
-}
+export type PublicComment = components['schemas']['PublicComment']
+export type PublicPost = components['schemas']['PublicPost']
+export type RoomInput = components['schemas']['RoomInput']
 
 export const api = {
-  // persona
-  createPersona: (p: Partial<Persona>) => call('CreatePersona', p),
-  getPersona: (id: string) => call('GetPersona', id),
-  listPersonas: (): Promise<Persona[]> => call('ListPersonas'),
-  updatePersona: (p: Persona) => call('UpdatePersona', p),
-  deletePersona: (id: string) => call('DeletePersona', id),
-  aiExtractPersona: (raw: string): Promise<Persona> => call('AIExtractPersona', raw),
-  // memory
-  getSnapshots: (pid: string): Promise<MemorySnapshot[]> => call('GetSnapshots', pid),
-  rollbackToSnapshot: (pid: string, sid: string): Promise<Persona> => call('RollbackToSnapshot', pid, sid),
-  addMemory: (pid: string, content: string, imp: number, tags: string[]): Promise<MemoryEntry> => call('AddMemory', pid, content, imp, tags),
-  getMemories: (pid: string): Promise<MemoryEntry[]> => call('GetMemories', pid),
-  recallMemories: (pid: string, q: string, k: number): Promise<MemoryEntry[]> => call('RecallMemories', pid, q, k),
-  // story
-  createStory: (title: string, desc: string, pids: string[], userRole: string): Promise<StorySession> => call('CreateStory', title, desc, pids, userRole),
-  getStory: (id: string): Promise<StorySession> => call('GetStory', id),
-  listStories: (): Promise<StorySession[]> => call('ListStories'),
-  sendStoryMessage: (sid: string, pid: string, msg: string): Promise<StorySession> => call('SendStoryMessage', sid, pid, msg),
-  // community
-  getPosts: (tag: string): Promise<OCPost[]> => call('GetPosts', tag),
-  createPost: (pid: string, content: string, tags: string[]): Promise<OCPost> => call('CreatePost', pid, content, tags),
-  likePost: (id: string) => call('LikePost', id),
-  commentPost: (id: string, pid: string, content: string) => call('CommentPost', id, pid, content),
-  // chat & settings
-  chat: (req: ChatRequest): Promise<ChatMessage> => call('Chat', req),
-  getPersonaMessages: (pid: string): Promise<ChatMessage[]> => call('GetPersonaMessages', pid),
-  clearPersonaMessages: (pid: string): Promise<void> => call('ClearPersonaMessages', pid),
-  getSettings: (): Promise<AppSettings> => call('GetSettings'),
-  saveSettings: (s: AppSettings) => call('SaveSettings', s),
-  // roaming
-  getRoamState: (): Promise<RoamView> => call('GetRoamState'),
-  setRoamRunning: (running: boolean): Promise<RoamView> => call('SetRoamRunning', running),
-  setRoamInterval: (seconds: number): Promise<RoamView> => call('SetRoamInterval', seconds),
-  roamStep: (): Promise<RoamView> => call('RoamStep'),
-  // skill / preset library
-  listSkills: (): Promise<Skill[]> => call('ListSkills'),
-  createSkill: (s: Partial<Skill>): Promise<Skill> => call('CreateSkill', s),
-  deleteSkill: (id: string) => call('DeleteSkill', id),
-  listPresets: (): Promise<Preset[]> => call('ListPresets'),
-  createPreset: (p: Partial<Preset>): Promise<Preset> => call('CreatePreset', p),
-  updatePreset: (p: Preset): Promise<Preset> => call('UpdatePreset', p),
-  deletePreset: (id: string) => call('DeletePreset', id),
-  applyPreset: (personaId: string, presetId: string): Promise<Persona> => call('ApplyPreset', personaId, presetId),
-  toggleSkill: (personaId: string, skillId: string): Promise<Persona> => call('ToggleSkill', personaId, skillId),
-  // demo utilities
-  getStats: (): Promise<AppStats> => call('GetStats'),
-  testConnection: (): Promise<string> => call('TestConnection'),
-  resetDemoData: () => call('ResetDemoData'),
-  previewPersonaPrompt: (personaId: string): Promise<string> => call('PreviewPersonaPrompt', personaId),
-  // group chats & script rooms
-  listGroups: (): Promise<Group[]> => call('ListGroups'),
-  getGroup: (id: string): Promise<Group> => call('GetGroup', id),
-  sendGroupMessage: (id: string, content: string, kind: string, meta: string): Promise<Group> =>
-    call('SendGroupMessage', id, content, kind, meta),
-  setGroupsLive: (live: boolean) => call('SetGroupsLive', live),
-  // github skill discovery
-  searchGitHubSkills: (query: string): Promise<GitHubSkill[]> => call('SearchGitHubSkills', query),
-  importGitHubSkill: (repo: string): Promise<Skill> => call('ImportGitHubSkill', repo),
+  publicFeed: (cursor?: string, tag?: string) => {
+    const search = new URLSearchParams()
+    if (cursor) search.set('cursor', cursor)
+    if (tag) search.set('tag', tag)
+    return get<components['schemas']['FeedPage']>('feed?' + search.toString())
+  },
+  publishPost: (content: string, tags: string[]) => post<PublicPost>('feed', { content, tags }),
+  likePublicPost: (id: string, liked: boolean) => put<PublicPost>('feed/' + enc(id) + '/like', { liked }),
+  commentPublicPost: (id: string, content: string) => post<PublicPost>('feed/' + enc(id) + '/comments', { content }),
+  deletePublicPost: (id: string) => remove('feed/' + enc(id)),
+  deletePublicComment: (id: string, comment: string) => remove('feed/' + enc(id) + '/comments/' + enc(comment)),
+  reportPublicPost: async (id: string, reason: string) => { await post('feed/' + enc(id) + '/report', { reason }) },
+  createPersona: (p: Partial<Persona>) => post<Persona>('personas', p),
+  getPersona: (id: string) => get<Persona>(role(id)),
+  listPersonas: () => get<Persona[]>('personas'),
+  updatePersona: (p: Persona) => put<Persona>(role(p.id), p),
+  deletePersona: (id: string) => remove(role(id)),
+  aiExtractPersona: (rawText: string, key = requestId()) => generate<Persona>('/v1/personas/extract', { rawText }, key),
+  getSnapshots: (pid: string) => get<MemorySnapshot[]>(role(pid) + '/snapshots'),
+  rollbackToSnapshot: (pid: string, snapshotId: string) => post<Persona>(role(pid) + '/rollback', { snapshotId }),
+  addMemory: (pid: string, content: string, important: number, tags: string[]) =>
+    post<MemoryEntry>(role(pid) + '/memories', { content, important, tags }),
+  deleteMemory: (pid: string, id: string) => remove(role(pid) + '/memories/' + enc(id)),
+  getMemories: (pid: string) => get<MemoryEntry[]>(role(pid) + '/memories'),
+  recallMemories: (pid: string, q: string, k: number) => get<MemoryEntry[]>(role(pid) + '/memories?q=' + enc(q) + '&topk=' + k),
+  createStory: (title: string, description: string, personaIds: string[], userRole: string) =>
+    post<StorySession>('stories', { title, description, personaIds, userRole }),
+  getStory: (id: string) => get<StorySession>('stories/' + enc(id)),
+  deleteStory: (id: string) => remove('stories/' + enc(id)),
+  listStories: () => get<StorySession[]>('stories'),
+  sendStoryMessage: (sid: string, personaId: string, message: string, key = requestId()) =>
+    generate<StorySession>('/v1/stories/' + enc(sid) + '/say', { personaId, message }, key),
+  getPosts: (tag = '') => get<OCPost[]>('posts?tag=' + enc(tag)),
+  createPost: (personaId: string, content: string, tags: string[]) => post<OCPost>('posts', { personaId, content, tags }),
+  deletePost: (id: string) => remove('posts/' + enc(id)),
+  likePost: (id: string) => post<OCPost>('posts/' + enc(id) + '/like'),
+  commentPost: (id: string, personaId: string, content: string) => post<OCPost>('posts/' + enc(id) + '/comments', { personaId, content }),
+  chat: ({ personaId, clientMsgId, ...body }: ChatRequest, onDelta?: (chunk: string) => void) =>
+    generate<ChatMessage>('/v1/' + role(personaId) + '/chat', body, clientMsgId, onDelta),
+  listConversations: () => get<Conversation[]>('conversations'),
+  searchMessages: (id: string, query: string, beforeSeq?: number, limit = 20, signal?: AbortSignal) =>
+    request<ChatMessage[]>('/v1/conversations/' + enc(id) + '/search', {
+      method: 'POST', body: { query, beforeSeq, limit }, signal,
+    }),
+  messageContext: async (id: string, seq: number, signal?: AbortSignal) => {
+    const path = '/v1/conversations/' + enc(id) + '/messages?'
+    const [older, newer] = await Promise.all([
+      request<ChatMessage[]>(path + 'limit=6&before_seq=' + (seq + 1), { signal }),
+      request<ChatMessage[]>(path + 'limit=5&after_seq=' + seq, { signal }),
+    ])
+    // The anchor may have been cleared on another device since the search.
+    return older[older.length - 1]?.seq === seq ? older.concat(newer) : []
+  },
+  markRead: (id: string, seq: number) => put<boolean>('conversations/' + enc(id) + '/read', { seq }),
+  getPersonaMessages: (pid: string, beforeSeq?: number) =>
+    get<ChatMessage[]>('conversations/' + enc(pid) + '/messages' + (beforeSeq ? '?before_seq=' + beforeSeq : '')),
+  clearPersonaMessages: (pid: string) => remove('conversations/' + enc(pid) + '/messages'),
+  getSettings: () => get<AppSettings>('settings'),
+  getDefaults: () => get<AppSettings>('defaults'),
+  saveSettings: (s: AppSettings) => put<AppSettings>('settings', s),
+  getRoamState: () => get<RoamView>('roam'),
+  setRoamRunning: (running: boolean) => put<RoamView>('roam/running', { running }),
+  setRoamInterval: (seconds: number) => put<RoamView>('roam/interval', { seconds }),
+  roamStep: () => post<RoamView>('roam/step'),
+  listSkills: () => get<Skill[]>('skills'),
+  createSkill: (s: Partial<Skill>) => post<Skill>('skills', s),
+  deleteSkill: (id: string) => remove('skills/' + enc(id)),
+  listPresets: () => get<Preset[]>('presets'),
+  createPreset: (p: Partial<Preset>) => post<Preset>('presets', p),
+  updatePreset: (p: Preset) => put<Preset>('presets/' + enc(p.id), p),
+  deletePreset: (id: string) => remove('presets/' + enc(id)),
+  applyPreset: (pid: string, presetId: string) => put<Persona>(role(pid) + '/preset', { presetId }),
+  toggleSkill: (pid: string, skillId: string) => post<Persona>(role(pid) + '/skills', { skillId }),
+  getStats: () => get<AppStats>('stats'),
+  previewPersonaPrompt: (pid: string) => get<string>(role(pid) + '/prompt'),
+  listGroups: () => get<Group[]>('rooms'),
+  createRoom: (room: RoomInput) => post<Group>('rooms', room),
+  updateRoom: (id: string, room: RoomInput) => put<Group>('rooms/' + enc(id), room),
+  deleteRoom: (id: string) => remove('rooms/' + enc(id)),
+  getGroup: (id: string) => get<Group>('rooms/' + enc(id)),
+  sendGroupMessage: (id: string, message: string, kind: string, meta: string, key = requestId()) =>
+    generate<Group>('/v1/rooms/' + enc(id) + '/say', { message, kind, meta }, key),
+  getGroupsLive: () => get<boolean>('rooms/live'),
+  setGroupsLive: (live: boolean) => put<boolean>('rooms/live', { live }),
+  getFavorites: () => get<string[]>('favorites'),
+  toggleFavorite: (emoji: string) => post<string[]>('favorites/toggle', { emoji }),
+  searchGitHubSkills: (query: string) => get<GitHubSkill[]>('github/skills?q=' + enc(query)),
+  importGitHubSkill: (repo: string) => post<Skill>('github/import', { repo }),
 }

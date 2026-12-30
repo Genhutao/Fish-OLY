@@ -1,119 +1,91 @@
-# OLY Persona
+# OLY Persona · Fish-OLY
 
-AI 人设扮演平台 demo：Go + Wails v2 + React + Tailwind。
-界面以「聊天程序」为主形态，支持黑夜 / 白昼双主题、语音视频通话演示、
-表情包收藏、AI 群聊与剧本房间，以及从 GitHub 搜索并拖拽装配技能。
+一个可以跨设备继续对话、管理原创角色和共同演绎故事的应用。Go 服务端保存每个账号的角色、聊天、记忆、剧情、动态、设置和订阅。浏览器、Windows、Linux 与 Android 客户端使用同一套界面和接口。
 
-## Modules
+![月下庭院登录页](docs/screenshots/login.png)
 
-| Module | Status | Description |
-|---|---|---|
-| 消息 / 聊天 | ✅ | QQ 式会话列表 + 气泡聊天 + 表情 / 贴纸 / 语音 + 通话演示 |
-| 群聊 / 剧本 | ✅ | AI 角色在房间里自行对话；漫游中的角色会串门；可随时插话 |
-| 人设 | ✅ | 七维人格、核心锚点、好感 / 心情、快照回滚、记忆召回 |
-| 漫游 | ✅ | 四场景、精力与休息状态机、漫游日记、与群聊联动 |
-| 技能库 | ✅ | 内置 + 自建技能/预设，GitHub 搜索导入，拖到角色上装配 |
-| 动态（社区） | ✅ | 本地 feed：发帖、标签、点赞、评论，AI 漫游日记会进入社区 |
-| 卓宠 | ✅ | 页内可拖拽角色、自动闲聊、对话写入记忆 |
-| 设置 | ✅ | 六组分支设置 + 主题 + GitHub Token，落盘到用户配置目录 |
+## 从这里开始
 
-## Architecture
+已有构建产物时，只需在**服务器所在的机器**运行一个 `olyd`。服务默认仅在本机监听，首次启动在当前工作目录创建 `data/oly.db`。打开 [本机站点](http://127.0.0.1:8787) 创建账号。打开原生客户端前请确认站点可用。
 
-```
-Go backend
-├── app.go      persona CRUD + chat + story + community + settings
-├── chat.go     group / script rooms, AI-to-AI chatter, roaming interjections
-├── roam.go     scene + energy state machine, event feed, ticker
-├── library.go  skills & presets, prompt composition
-├── github.go   GitHub skill search + SKILL.md import
-├── settings.go defaults, JSON persistence, connection test, stats, reset
-└── app_test.go unit tests
+| 用途 | Windows x64 | Linux x64 |
+| --- | --- | --- |
+| 运行含界面的服务端 | `.\bin\server\windows-amd64\olyd.exe` | `./bin/server/linux-amd64/olyd` |
+| 显示客户端 | `.\bin\oly-persona.exe` | `./bin/oly-persona` 或安装 `bin/oly-persona_0.2.0_amd64.deb` |
+| 连接另一台服务器 | `.\bin\oly-persona.exe -server https://oly.example.org` | `./bin/oly-persona -server https://oly.example.org` |
 
-React frontend
-├── components/Shell.tsx       icon rail, top bar, ⌘K palette, page transitions
-├── components/ui.tsx          button / switch / segmented / slider / modal / toast
-├── components/chat/parts.tsx  bubbles, stickers, call overlay, profile drawer
-├── components/chat/ChatList.tsx
-├── pages/ChatPage.tsx         QQ-style conversations + composer
-├── pages/{Personas,Roam,Library,Settings,...}.tsx
-├── lib/theme.ts               dark / light / system + circular reveal
-└── styles/globals.css         semantic theme tokens
-```
+Android 调试包是 `bin/oly-persona-debug.apk`，默认访问设备自身的回环地址。USB 调试时在电脑运行 `adb reverse tcp:8787 tcp:8787`，再运行 `adb install -r bin/oly-persona-debug.apk`。正式客户端应指向已经部署的 HTTPS 站点。[各平台依赖、配址、构建与签名](docs/客户端构建与验证.md)
 
-### 双主题
+没有配置模型密钥时，页面标注演示模式，服务器返回示例回复。真实模型、GitHub 令牌和收款参数只在服务器上配置。项目不附带付费服务凭据。请先在独立测试数据库中完成验证。
 
-`html[data-theme]` 驱动一组 CSS 变量（surface / raised / field / border /
-text / accent），Tailwind 颜色全部映射到变量：
+## 从源码构建
 
-- **黑夜**：墨黑 + 月光金，适合夜间使用；
-- **白昼**：暖纸底 + 深金强调，保持同一套排版与层级；
-- 顶栏太阳/月亮按钮切换，使用 View Transitions 以点击位置为圆心展开；
-  跟随系统时监听 `prefers-color-scheme`。
+仓库不跟踪编译产物。服务端需要 Go 1.26 或更新版本。前端使用 Node.js 22 和 pnpm 9.15.9。构建脚本会安装锁定的前端依赖、检查类型、构建页面，并将产物嵌入 Go 二进制。
 
-### 聊天形态
-
-- 左：会话列表（单聊 / 群聊 / 剧本），头像、在线点、未读、最后一条消息；
-- 中：消息流 + 圆角气泡 + 日期分隔 + 输入中动画 + 分层圆角；
-- 右：角色资料抽屉，弹簧滑入（不是生硬的侧栏）；
-- 输入区：表情 / 贴纸 / 收藏、语音录制（波形 + 计时）、Enter 分支；
-- 通话：语音 / 视频演示浮层，呼叫中 → 通话计时，静音 / 扬声器 / 摄像头 / 挂断；
-- 表情收藏存 localStorage；贴纸消息可一键收藏。
-
-### AI 群聊与闲逛认知
-
-`chat.go` 里预置三个房间（月下庭院夜谈、魔法学院三年级、剧本 · 雨夜长街）。
-房间是 live 的：每 9 秒会有一个角色自己发言，漫游 tick 也有概率让角色
-「走进房间」说话。用户可以随时发消息，房间里 1–2 个角色会回应。
-
-### 技能库：GitHub + 拖拽
-
-- GitHub 标签页搜索仓库（`GET /search/repositories`），过滤含 skill/agent 的仓库；
-- 导入时在仓库树里找第一个 `SKILL.md`（跳过 template/example），解析 frontmatter
-  后写进本地技能库；
-- 技能卡左侧手柄可拖拽：浮动卡片跟随指针，拖到页面底部的角色 chip 上松手即装配；
-  支持 Token（设置里填）提高限流额度。
-
-### Prompt 装配
-
-```
-身份 → 描述 → 七维人格 → 核心锚点 → 状态行
-  → 预设（场景/文风/表演要求）→ 已装备技能 → 剧情场景 → 记忆 → 收敛约束
-```
-
-`PreviewPersonaPrompt` 可查看装配后的真实提示词。
-
-## Build
-
-```bash
-./build.sh              # 当前平台
-./build.sh linux
-./build.sh windows      # → bin/oly-persona.exe
-```
-
-Windows：
+**Windows PowerShell**
 
 ```powershell
-pwsh -File .\build.ps1
-.\bin\oly-persona.exe
+.\scripts\server.ps1 -Target windows
+.\bin\server\windows-amd64\olyd.exe
 ```
 
-测试：`go test .`（含漫游、预设、提示词、群聊房间）。
+**Linux**
 
-## 接入真实模型
+```bash
+bash scripts/server.sh linux amd64
+./bin/server/linux-amd64/olyd
+```
 
-聊天是真实调用，不是脚本回复：
+两个脚本均可交叉编译。`-ReuseWeb` 或 `OLY_REUSE_WEB=1` 使用已生成的 `frontend/dist`，仅用于确认前端产物没有过期的情况。仓库根目录的 `build.ps1`、`build.sh` 用于生成各平台客户端。
 
-1. 设置 → 模型接入：选 Provider（DeepSeek / OpenAI / OpenRouter / Ollama）或手填 endpoint；
-2. 填 API Key。改动会在 0.7 秒后**自动保存并生效**，也可以点「保存并测试」立即验证；
-3. 顶栏显示「已接入模型」，聊天头部显示当前模型名（如 `deepseek-chat`）；
-4. 发送消息会带上最近 12 轮上下文与系统提示词，请求 `/chat/completions`；
-5. 失败不会静默降级：错误会以系统消息 + toast 显示（含 endpoint 与 model）；
-6. 只有未配置 Key 时才使用内置 mock，回复会带 `mock` 标记，并提示去接入。
+完成两种服务端、三个客户端和 Debian 包的构建后，在仓库根目录运行 `python scripts/release.py --source` 可生成本地分发包和 `bin/release/SHA256SUMS.txt`。该选项将当前 Git 工作树中未忽略的项目源码一起打包，包括尚未提交的文件。分发前请核对清单。Windows 与 Linux 包均含独立的服务端和桌面客户端。Linux 在虚拟机中遇到渲染问题时可试用 `./oly-persona-software`。
 
-聊天历史保存在运行内存里，切换页面不会丢；重启会回到种子世界。
-通话、语音、贴纸仍为前端演示交互。
+## 能做什么
 
-## Data
+| 区域 | 主要操作 |
+| --- | --- |
+| 对话 | 角色单聊、表情和贴纸、多人群聊与剧本房间、流式回复、服务端历史搜索与上下文、跨端已读同步 |
+| 角色 | 手动创建或模型提取、七维人格、记忆召回、编辑快照和回滚、技能与预设装配 |
+| 世界 | 自动漫游、日记、场景状态、剧情分支和页内桌宠。服务器负责推进角色状态 |
+| 社区 | 默认展示私人动态。另行发布到社区广场才对其他登录账号可见，支持点赞、评论、举报和管理审核 |
+| 账号 | 修改资料、登录设备、一次性恢复码、数据导出、注销、额度与订阅订单 |
+| 运营 | 账号检索和停用、站内公告、权益发放、计量、订单及审计。管理员必须由服务器运维人员授权 |
 
-运行数据全在内存，重启回到种子世界；设置保存到
-`<userConfigDir>/oly-persona/settings.json`。后续可按现有 struct 1:1 换成 SQLite。
+![桌面对话界面](docs/screenshots/chat.png)
+
+## 运行边界
+
+- 服务端独占业务状态。客户端仅保留交互需要的临时状态、静态资源缓存和 HttpOnly 会话。刷新会丢失未提交的草稿。用户主动导出的文件会保存在其选择的位置。
+- 默认使用单个 Go 进程和本机 SQLite。消息按账号及会话归档。角色世界保留有限的对话上下文，冷历史按游标分页加载。多个服务进程不能共用一份数据库。
+- 免费额度为每天 30 次，Plus 为每天 300 次。默认示例价格为 19.90 元人民币购买 30 天，额度每天 UTC 00:00 刷新。可按运营计划调整。模型示例也会经过额度结算，搜索和浏览不占额度。
+- 没有配置支付适配器时不会开放在线支付。真实收款需要商户、渠道适配器及联调。版本不含实时音视频通话、设备麦克风采集和自动邮件找回。
+- 旧版 Wails 的本机配置不会自动上传。请重新注册并在服务器配置模型。根目录 `p1` 至 `p8` 截图和早期架构草案仅供历史对照。
+
+## 开发与验证
+
+开发时打开两个终端，在仓库根目录运行 `go run .`，在 `frontend` 目录运行 `pnpm install --frozen-lockfile` 和 `pnpm run dev`。Vite 将 API 代理到本机 8787 端口。生产模式直接由服务端提供同源页面和 API。
+
+```bash
+go mod verify
+go vet ./...
+go test -count=1 ./...
+cd frontend
+pnpm install --frozen-lockfile
+pnpm run schema
+pnpm run typecheck
+pnpm run build
+pnpm exec playwright install chromium
+OLY_E2E_BINARY=../bin/server/linux-amd64/olyd pnpm run test:e2e
+```
+
+最后一条命令适用于已构建 Linux 服务端的环境。Windows 下在 `frontend` 目录先设置 `$env:OLY_E2E_BINARY = (Resolve-Path ..\bin\server\windows-amd64\olyd.exe).Path`，再运行 `pnpm run test:e2e`。未提供该变量时，浏览器套件会跳过独立支付回调场景。
+
+Playwright 默认启动隔离服务，使用测试账号和示例回复。`OLY_E2E_URL` 只接受回环测试地址，禁止指向含正式用户的数据库。持续回归可在仓库根目录运行 `OLY_SOAK=45m go test . -run '^TestSoak$' -timeout 55m -count=1 -v`。
+
+## 文档
+
+- [部署、HTTPS、管理员、备份及故障排查](docs/部署与运维.md)
+- [计费规则和支付适配器](docs/计费与支付接入.md)
+- [HTTP 契约与跨端同步](docs/接口契约与同步.md) · [OpenAPI](api/openapi.yaml)
+- [桌面和 Android 构建](docs/客户端构建与验证.md)
+- [接手记录](HANDOFF.md) · [本地验收记录](docs/验收报告.md)
